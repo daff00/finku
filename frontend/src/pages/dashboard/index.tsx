@@ -2,7 +2,7 @@
 import { useAccounts, useNetworth, useTransactions, useMonthly, useCategories, useAmountVisibility } from "@/hooks";
 import { useAuth } from "@/hooks/useAuth";
 import { Eye, EyeOff } from "lucide-react";
-import type { MonthlySummary } from "@/types";
+import type { MonthlySummary, NetWorthAccountBalance } from "@/types";
 
 import GreetingSection from "@/components/dashboard/GreetingSection";
 import NetWorthCard from "@/components/dashboard/NetWorthCard";
@@ -55,12 +55,15 @@ export default function DashboardPage() {
   // ── Derived data ──
   const accountList = accounts ?? [];
   const transactionList = transactions ?? [];
-  const totalNetworth = networth?.total ?? "0";
+  const totalNetworth = networth?.total;
 
-  const balanceMap: Record<number, string> = {};
-  networth?.per_account?.forEach((acc: any) => {
-    balanceMap[acc.account_id] = acc.balance;
-  });
+  const balanceMap = networth?.per_account.reduce<Record<number, NetWorthAccountBalance>>(
+    (balances, accountBalance) => {
+      balances[accountBalance.account_id] = accountBalance;
+      return balances;
+    },
+    {},
+  );
 
   const currentMonthData = allMonthlyData?.find(
     (item: MonthlySummary) => item.month.slice(0, 7) === currentMonthStr

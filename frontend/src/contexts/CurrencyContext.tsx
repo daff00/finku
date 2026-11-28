@@ -1,9 +1,12 @@
 // frontend/src/contexts/CurrencyContext.tsx
 import { createContext, useContext, useState, useEffect, type ReactNode } from "react";
 import { useExchangeRate } from "@/hooks/useExchangeRate";
-import { formatIDR } from "@/lib/formatters"
+import {
+  formatCurrencyAmount,
+  type DisplayCurrency,
+} from "@/lib/currencyDisplay";
 
-type Currency = "IDR" | "USD";
+type Currency = DisplayCurrency;
 
 interface CurrencyContextType {
   currency: Currency;
@@ -12,7 +15,7 @@ interface CurrencyContextType {
   rate: number | undefined;
   isLoading: boolean;
   rateStatus: "loading" | "fresh" | "stale" | "unavailable";
-  formatAmount: (amount: number, sourceCurrency?: Currency) => string;
+  formatAmount: (amount: number | undefined, sourceCurrency?: Currency) => string;
 }
 
 const CurrencyContext = createContext<CurrencyContextType | undefined>(undefined);
@@ -43,36 +46,11 @@ export function CurrencyProvider({ children }: { children: ReactNode }) {
     setCurrency((prev) => (prev === "IDR" ? "USD" : "IDR"));
   };
 
-  const formatAmount = (amount: number, sourceCurrency: Currency = "IDR"): string => {
-    const formatAsCurrency = (value: number, target: Currency) => {
-      if (target === "IDR") return formatIDR(value);
-      return `$${value.toLocaleString("en-US", {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-      })}`;
-    };
-
-    if (sourceCurrency === currency) {
-      return formatAsCurrency(amount, currency);
-    }
-
-    if (sourceCurrency === "USD" && currency === "IDR") {
-      if (!rate) return "Rp —";
-      const value = amount * rate;
-      return formatIDR(value);
-    }
-
-    if (sourceCurrency === "IDR" && currency === "USD") {
-      if (isLoading) return "$ •••";
-      if (!rate) return "$ —";
-      const usdAmount = amount / rate;
-      return `$${usdAmount.toLocaleString("en-US", {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-      })}`;
-    }
-
-    return formatAsCurrency(amount, currency);
+  const formatAmount = (
+    amount: number | undefined,
+    sourceCurrency: Currency = "IDR",
+  ): string => {
+    return formatCurrencyAmount(amount, sourceCurrency, currency, rate, isLoading);
   };
 
   return (

@@ -136,6 +136,16 @@ class AccountBalanceOut(BaseModel):
     name: str
     bank: BankEnum
     color: str
+    currency: CurrencyEnum
+    balance: Decimal
+    idr_balance: Decimal
+
+
+class SpendingByAccountOut(BaseModel):
+    account_id: int
+    name: str
+    bank: BankEnum
+    color: str
     balance: Decimal
 
 

@@ -1,16 +1,18 @@
 // frontend/src/components/dashboard/AccountGrid.tsx
 import type { Account } from "@/types";
+import type { NetWorthAccountBalance } from "@/types";
 import { BANK_COLORS, BANK_LABELS } from "@/lib/constants";
+import { selectAccountBalanceSource } from "@/lib/currencyDisplay";
 import { useCurrency } from "@/contexts/CurrencyContext";
 
 interface AccountGridProps {
   accounts: Account[];
-  balanceMap: Record<number, string>;
+  balanceMap: Record<number, NetWorthAccountBalance> | undefined;
   showAmount: boolean;
 }
 
 export default function AccountGrid({ accounts, balanceMap, showAmount }: AccountGridProps) {
-  const { formatAmount } = useCurrency();
+  const { currency, formatAmount } = useCurrency();
 
   if (accounts.length === 0) {
     return <div className="mt-3 text-[12px] text-text-secondary font-sans">No accounts yet.</div>;
@@ -29,7 +31,10 @@ export default function AccountGrid({ accounts, balanceMap, showAmount }: Accoun
       "
     >
       {accounts.map((account) => {
-        const balance = balanceMap[account.id] ?? "0";
+        const displayBalance = selectAccountBalanceSource(
+          balanceMap?.[account.id],
+          currency,
+        );
         const bankColor = account.color || BANK_COLORS[account.bank] || "var(--color-bank-other)";
         const bankLabel = BANK_LABELS[account.bank] || account.bank;
 
@@ -51,7 +56,10 @@ export default function AccountGrid({ accounts, balanceMap, showAmount }: Accoun
             </p>
             <p className="font-mono text-[15px] text-text-primary mt-3">
               {showAmount
-                ? formatAmount(Number(balance), account.currency ?? "IDR")
+                ? formatAmount(
+                    displayBalance ? Number(displayBalance.amount) : undefined,
+                    displayBalance?.sourceCurrency,
+                  )
                 : "•••••••••"}
             </p>
           </div>

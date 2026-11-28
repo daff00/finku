@@ -3,7 +3,7 @@ import { formatIDR } from "@/lib/formatters";
 import { useCurrency } from "@/contexts/CurrencyContext";
 
 interface NetWorthCardProps {
-  totalNetworth: string;
+  totalNetworth: string | undefined;
   accountCount: number;
   netChange: number;
   showAmount: boolean;
@@ -17,11 +17,11 @@ export default function NetWorthCard({
 }: NetWorthCardProps) {
   const { currency, formatAmount, rate } = useCurrency();
 
-  const networthNum = Number(totalNetworth);
+  const networthNum = totalNetworth === undefined ? undefined : Number(totalNetworth);
   const netChangeNum = Number(netChange);
   const isPositive = netChangeNum >= 0;
 
-  const displayNetworth = showAmount ? formatAmount(networthNum) : "•••••••••";
+  const displayNetworth = showAmount ? formatAmount(networthNum, "IDR") : "•••••••••";
   const displayNetChange = showAmount ? formatAmount(netChangeNum) : "•••••••••";
 
   return (
