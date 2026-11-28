@@ -22,6 +22,7 @@ from app.schemas.schemas import (
     CategoryBreakdownOut,
     MonthlySummaryOut,
     NetWorthOut,
+    SpendingByAccountOut,
 )
 
 router = APIRouter(prefix="/analytics", tags=["analytics"])
@@ -66,6 +67,12 @@ def sum_transactions_in_base_currency(
             transaction.amount, transaction.currency, usd_to_idr_rate
         )
     return total
+
+
+def sum_transactions_in_native_currency(
+    transactions: list[Transaction],
+) -> Decimal:
+    return sum((transaction.amount for transaction in transactions), Decimal("0"))
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
@@ -131,6 +138,9 @@ async def get_net_worth(
                 expense_transactions, usd_to_idr_rate
             )
             current = income_total - expense_total
+            native_current = sum_transactions_in_native_currency(
+                income_transactions
+            ) - sum_transactions_in_native_currency(expense_transactions)
         else:
             income_transactions = db.query(Transaction).filter(
                 Transaction.account_id == acc.id,
@@ -155,6 +165,10 @@ async def get_net_worth(
                 latest.amount, acc.currency, usd_to_idr_rate
             )
             current += income_after - expense_after
+            native_current = latest.amount
+            native_current += sum_transactions_in_native_currency(
+                income_transactions
+            ) - sum_transactions_in_native_currency(expense_transactions)
 
         total += current
         per_account.append(
@@ -163,7 +177,9 @@ async def get_net_worth(
                 name=acc.name,
                 bank=acc.bank,
                 color=acc.color,
-                balance=current,
+                currency=acc.currency,
+                balance=native_current,
+                idr_balance=current,
             )
         )
 
@@ -304,7 +320,7 @@ async def get_category_breakdown(
     return items
 
 
-@router.get("/accounts", response_model=list[AccountBalanceOut])
+@router.get("/accounts", response_model=list[SpendingByAccountOut])
 @analytics_limit
 async def get_spending_by_account(
     request: Request,
@@ -357,7 +373,7 @@ async def get_spending_by_account(
         ).first()
         if acc:
             result.append(
-                AccountBalanceOut(
+                SpendingByAccountOut(
                     account_id=acc.id,
                     name=acc.name,
                     bank=acc.bank,

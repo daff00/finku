@@ -315,6 +315,15 @@ def test_networth_mixed_currency_accounts(client, monkeypatch):
     assert response.status_code == 200
     data = response.json()
     assert data["total"] == "415000.00"
+    balances_by_account = {
+        account["name"]: account for account in data["per_account"]
+    }
+    assert balances_by_account["USD Savings"]["balance"] == "20.00"
+    assert balances_by_account["USD Savings"]["currency"] == "USD"
+    assert balances_by_account["USD Savings"]["idr_balance"] == "315000.00"
+    assert balances_by_account["IDR Savings"]["balance"] == "100000.00"
+    assert balances_by_account["IDR Savings"]["currency"] == "IDR"
+    assert balances_by_account["IDR Savings"]["idr_balance"] == "100000.00"
 
 
 def test_networth_with_usd_values_returns_503_without_exchange_rate(

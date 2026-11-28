@@ -120,9 +120,19 @@ export type AccountBalance = {
     balance: string
 }
 
+export type NetWorthAccountBalance = {
+    account_id: number
+    name: string
+    bank: BankEnum
+    color: string
+    currency: CurrencyEnum
+    balance: string
+    idr_balance: string
+}
+
 export type Networth = {
     total: string
-    per_account: AccountBalance[]
+    per_account: NetWorthAccountBalance[]
 }
 
 export type MonthlySummary = {
