@@ -11,6 +11,7 @@ The system SHALL provide a single user-visible currency preference that is share
 #### Scenario: User switches currency from IDR to USD
 - **WHEN** a user toggles the currency preference from IDR to USD
 - **THEN** visible amounts across the app update to USD formatting using the current exchange rate
+- **AND** each Dashboard account balance is formatted from its native amount when that amount is USD, or converted once from its IDR amount when that amount is IDR
 
 #### Scenario: User returns to IDR view
 - **WHEN** a user toggles the currency back to IDR
@@ -19,6 +20,7 @@ The system SHALL provide a single user-visible currency preference that is share
 #### Scenario: Net worth reflects the active reporting currency
 - **WHEN** the user changes the app display currency
 - **THEN** net worth and account totals are recalculated in that display currency from the native account balances rather than from raw mixed-currency values
+- **AND** the IDR net-worth total is shown directly in IDR mode or converted once to USD in USD mode
 
 #### Scenario: Stored values remain source-native
 - **WHEN** the app display currency changes
@@ -64,6 +66,22 @@ The system SHALL preserve the original transaction currency in the stored value 
 #### Scenario: Reporting totals never sum raw mixed values
 - **WHEN** an account balance or transaction total is combined across currencies for reporting
 - **THEN** each amount is converted into the selected reporting currency before aggregation
+
+### Requirement: Net-worth account balances expose native and IDR values
+The net-worth response SHALL return each account's balance in its native amount and currency separately from its IDR-converted balance. The net-worth total SHALL be the sum of the IDR-converted account balances.
+
+#### Scenario: USD account balance is returned in both currencies
+- **WHEN** a USD account has a current balance and the USD-to-IDR rate is available
+- **THEN** its response includes the native USD amount, `USD` currency, and the converted IDR amount as separate values
+- **AND** the response total equals the sum of all account IDR amounts
+
+#### Scenario: IDR account balance is returned in both currencies
+- **WHEN** an IDR account has a current balance
+- **THEN** its response includes the native IDR amount, `IDR` currency, and the same amount as its IDR-converted value
+
+#### Scenario: USD conversion rate is unavailable for net worth
+- **WHEN** a net-worth request includes a USD account and no usable exchange rate is available
+- **THEN** the API returns HTTP 503 rather than returning an invented IDR amount
 
 ### Requirement: Shared formatting logic
 The system SHALL centralize amount conversion and formatting in one shared formatter so repeated page-level logic does not drift across screens.
@@ -132,3 +150,12 @@ The application SHALL make stale or unavailable exchange-rate status visible whe
 #### Scenario: No rate is available for display conversion
 - **WHEN** no exchange rate is available
 - **THEN** the application displays a small `kurs tidak tersedia` indicator and does not render a converted numeric amount
+
+#### Scenario: Net-worth conversion is unavailable
+- **WHEN** USD display requires converting the IDR net-worth total and no usable rate is available
+- **THEN** the existing unavailable-rate indicator remains visible and the net-worth display does not show a fabricated numeric conversion
+
+#### Scenario: Net-worth analytics returns unavailable
+- **WHEN** the net-worth API returns HTTP 503 because a required exchange rate is unavailable
+- **THEN** the Dashboard does not replace the missing net-worth or account balances with zero amounts
+- **AND** the existing unavailable-rate indicator remains visible

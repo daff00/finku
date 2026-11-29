@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-11-29
+goal: Ensure transfer legs and snapshot date boundaries produce consistent
+  displayed and validated balances

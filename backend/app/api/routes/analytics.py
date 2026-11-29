@@ -1,18 +1,15 @@
 import calendar
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request, Response
-from sqlalchemy import func
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, Query, Request, Response
 
 from app.api.routes.exchange_rate import get_usd_to_idr_rate
 from app.core.dependencies import CurrentUser, DbSession
 from app.core.rate_limit import analytics_limit
+from app.services.balances import compute_current_balance
 from app.models.models import (
     Account,
-    Balance,
     CurrencyEnum,
     Transaction,
     TransactionTypeEnum,
@@ -69,12 +66,6 @@ def sum_transactions_in_base_currency(
     return total
 
 
-def sum_transactions_in_native_currency(
-    transactions: list[Transaction],
-) -> Decimal:
-    return sum((transaction.amount for transaction in transactions), Decimal("0"))
-
-
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 @router.get("/networth", response_model=NetWorthOut)
@@ -109,66 +100,12 @@ async def get_net_worth(
     total = Decimal("0")
 
     for acc in accounts:
-        latest = (
-            db.query(Balance)
-            .filter(
-                Balance.account_id == acc.id,
-                Balance.user_id == current_user.id,
-            )
-            .order_by(Balance.recorded_at.desc())
-            .first()
+        native_current = compute_current_balance(
+            db, current_user.id, acc.id
         )
-
-        if latest is None:
-            income_transactions = db.query(Transaction).filter(
-                Transaction.account_id == acc.id,
-                Transaction.user_id == current_user.id,
-                Transaction.type == TransactionTypeEnum.INCOME,
-            ).all()
-            expense_transactions = db.query(Transaction).filter(
-                Transaction.account_id == acc.id,
-                Transaction.user_id == current_user.id,
-                Transaction.type == TransactionTypeEnum.EXPENSE,
-            ).all()
-
-            income_total = sum_transactions_in_base_currency(
-                income_transactions, usd_to_idr_rate
-            )
-            expense_total = sum_transactions_in_base_currency(
-                expense_transactions, usd_to_idr_rate
-            )
-            current = income_total - expense_total
-            native_current = sum_transactions_in_native_currency(
-                income_transactions
-            ) - sum_transactions_in_native_currency(expense_transactions)
-        else:
-            income_transactions = db.query(Transaction).filter(
-                Transaction.account_id == acc.id,
-                Transaction.user_id == current_user.id,
-                Transaction.type == TransactionTypeEnum.INCOME,
-                Transaction.created_at > latest.recorded_at,
-            ).all()
-            expense_transactions = db.query(Transaction).filter(
-                Transaction.account_id == acc.id,
-                Transaction.user_id == current_user.id,
-                Transaction.type == TransactionTypeEnum.EXPENSE,
-                Transaction.created_at > latest.recorded_at,
-            ).all()
-
-            income_after = sum_transactions_in_base_currency(
-                income_transactions, usd_to_idr_rate
-            )
-            expense_after = sum_transactions_in_base_currency(
-                expense_transactions, usd_to_idr_rate
-            )
-            current = convert_value_to_base_currency(
-                latest.amount, acc.currency, usd_to_idr_rate
-            )
-            current += income_after - expense_after
-            native_current = latest.amount
-            native_current += sum_transactions_in_native_currency(
-                income_transactions
-            ) - sum_transactions_in_native_currency(expense_transactions)
+        current = convert_value_to_base_currency(
+            native_current, acc.currency, usd_to_idr_rate
+        )
 
         total += current
         per_account.append(

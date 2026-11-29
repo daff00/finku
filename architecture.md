@@ -120,8 +120,8 @@ Written so future-me (or AI agents) understand the WHY, not just the WHAT.
 **How it works:**
 - When an account is created, its zero baseline snapshot is created atomically in the same database transaction using one `db.commit()` (timestamped at the Unix epoch). If either insert fails, neither record is persisted.
 - When real balance snapshots are recorded (`POST /api/v1/balances`), they establish new reference points.
-- `compute_current_balance` live-calculates:
-  `latest_snapshot + income_after - expense_after + transfers_in_after - transfers_out_after`
+- The shared `compute_current_balance` service live-calculates each account balance from its latest snapshot and user-scoped transactions. `INCOME` and incoming transfers add; `EXPENSE` and outgoing transfers subtract.
+- **Snapshot boundary rule:** transaction dates are date-only while snapshots have timestamps, so ordering within the snapshot's day is unknowable. The snapshot's date is evaluated in Indonesia's UTC+7 (WIB) timezone; naive database timestamps are interpreted as UTC. Only transactions dated strictly after that local calendar date affect the balance. Transactions before or on that date are ignored. The transaction UI warns, without blocking saves, when a transaction date is on or before the snapshot date of an involved account.
 - Multi-currency reporting (`USD` and `IDR`) converts amounts to base currency (`IDR`) using the `exchangerate-api.com` provider and the exchange-rate cache before aggregation; if a USD conversion is required but no rate is available, the API returns HTTP 503 rather than using an invented rate.
 - Fee transactions cannot be deleted directly. The user must delete the parent transfer instead.
 

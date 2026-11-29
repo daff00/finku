@@ -5,9 +5,11 @@ import { ChevronDown } from "lucide-react";
 
 import { transactionService } from "@/services";
 import { useAccounts } from "@/hooks";
+import { useLatestBalance } from "@/hooks/useBalances";
 import { useCurrency } from "@/contexts/CurrencyContext";
 import { useExchangeRate } from "@/hooks/useExchangeRate";
 import { CATEGORY_LABELS } from "@/lib/constants";
+import { getJakartaCalendarDate } from "@/lib/formatters";
 import { TransactionTypeEnum, CurrencyEnum, CategoryEnum } from "@/types";
 import type { Transaction } from "@/types";
 
@@ -76,12 +78,18 @@ export default function AddTransactionSheet({
 }: AddTransactionSheetProps) {
 
     const [accountId, setAccountId] = useState<string>("");
+    const [targetAccountId, setTargetAccountId] = useState<string>("");
 
     const queryClient = useQueryClient();
     const { data: accounts = [] } = useAccounts();
     const { currency: activeCurrency, rate } = useCurrency();
     const { data: exchangeRateData } = useExchangeRate();
+    const { data: sourceBalance } = useLatestBalance(Number(accountId));
+    const { data: targetBalance } = useLatestBalance(Number(targetAccountId));
     const selectedAccount = accounts.find((acc) => String(acc.id) === accountId);
+    const selectedTargetAccount = accounts.find(
+        (acc) => String(acc.id) === targetAccountId
+    );
 
     // ── Form state ─────────────────────────────────────────────────
     const [type, setType] = useState<TransactionType>(
@@ -92,7 +100,6 @@ export default function AddTransactionSheet({
     );
     const [amount, setAmount] = useState(""); // raw, backend-safe value
     const [title, setTitle] = useState("");
-    const [targetAccountId, setTargetAccountId] = useState<string>("");
     const [category, setCategory] = useState<string>("");
     const [date, setDate] = useState(TODAY);
     const [note, setNote] = useState("");
@@ -256,6 +263,19 @@ export default function AddTransactionSheet({
     const selectedCategoryLabel = category
         ? CATEGORY_OPTIONS.find((c) => c.value === category)?.label ?? "Select category"
         : "Select category";
+
+    const affectedBalanceAccounts = [
+        { account: selectedAccount, balance: sourceBalance },
+        ...(type === TransactionTypeEnum.TRANSFER
+            ? [{ account: selectedTargetAccount, balance: targetBalance }]
+            : []),
+    ].filter(({ account, balance }) => {
+        return (
+            account &&
+            balance &&
+            date <= getJakartaCalendarDate(balance.recorded_at)
+        );
+    });
 
     // ── Render ────────────────────────────────────────────────────
     return (
@@ -430,6 +450,17 @@ export default function AddTransactionSheet({
                             onChange={(e) => setDate(e.target.value)}
                             className="h-auto text-center font-mono text-base sm:text-2xl font-normal bg-transparent border-0 border-b border-border rounded-none px-0 py-2 focus:border-accent [&:focus]:ring-0 [&:focus]:ring-offset-0 [&:focus]:outline-none"
                         />
+                        {affectedBalanceAccounts.length > 0 && (
+                            <p className="rounded-[4px] border border-border bg-bg px-3 py-2 text-[12px] font-sans text-text-secondary">
+                                This date is on or before the latest balance snapshot for{" "}
+                                {affectedBalanceAccounts
+                                    .map(({ account }) => account?.name)
+                                    .join(", ")}.{" "}
+                                {affectedBalanceAccounts.length > 1
+                                    ? "will not change these accounts' balances."
+                                    : "will not change this account's balance."}
+                            </p>
+                        )}
                     </div>
 
                     {/* ── Note ── */}

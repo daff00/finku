@@ -3,7 +3,9 @@ import { useState, useEffect } from "react";
 import { ChevronDown } from "lucide-react";
 
 import { useUpdateTransaction } from "@/hooks";
+import { useLatestBalance } from "@/hooks/useBalances";
 import { CATEGORY_LABELS } from "@/lib/constants";
+import { getJakartaCalendarDate } from "@/lib/formatters";
 import { TransactionTypeEnum, CurrencyEnum, CategoryEnum } from "@/types";
 import type { Transaction } from "@/types";
 
@@ -80,6 +82,7 @@ export default function EditTransactionSheet({
   transaction,
 }: EditTransactionSheetProps) {
   const updateTx = useUpdateTransaction();
+  const { data: latestBalance } = useLatestBalance(transaction?.account_id ?? 0);
 
   const [type, setType] = useState<TransactionTypeEnum>(TransactionTypeEnum.EXPENSE);
   const [amount, setAmount] = useState("");
@@ -143,6 +146,12 @@ export default function EditTransactionSheet({
   const selectedCategoryLabel = category
     ? CATEGORY_OPTIONS.find((c) => c.value === category)?.label ?? "Select category"
     : "Select category";
+  const snapshotDate = latestBalance
+    ? getJakartaCalendarDate(latestBalance.recorded_at)
+    : undefined;
+  const dateIsAtOrBeforeSnapshot = Boolean(
+    date && snapshotDate && date <= snapshotDate
+  );
 
   if (!transaction) return null;
 
@@ -260,6 +269,12 @@ export default function EditTransactionSheet({
                 onChange={(e) => setDate(e.target.value)}
                 className="h-auto text-center font-mono text-base sm:text-2xl font-normal bg-transparent border-0 border-b border-border rounded-none px-0 py-2 focus:border-accent [&:focus]:ring-0 [&:focus]:ring-offset-0 [&:focus]:outline-none"
               />
+              {dateIsAtOrBeforeSnapshot && (
+                <p className="rounded-[4px] border border-border bg-bg px-3 py-2 text-[12px] font-sans text-text-secondary">
+                  This date is on or before the latest balance snapshot. This
+                  account&apos;s balance will not change.
+                </p>
+              )}
             </div>
 
             {/* ── Note ── */}
