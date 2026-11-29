@@ -53,9 +53,52 @@ def test_networth_with_snapshot(client, sample_account, sample_balance):
     assert data["per_account"][0]["color"] == "#0066AE"
 
 
-def test_networth_with_transactions_after_snapshot(
-    client, sample_account, sample_balance, sample_transaction, sample_expense
-):
+def test_networth_with_transactions_after_snapshot(client):
+    account = client.post(
+        "/api/v1/accounts",
+        json={
+            "name": "BCA After Snapshot",
+            "bank": "BCA",
+            "type": "SAVINGS",
+            "color": "#0066AE",
+            "currency": "IDR",
+        },
+    ).json()
+    snapshot = client.post(
+        "/api/v1/balances",
+        json={
+            "account_id": account["id"],
+            "amount": "32100000",
+            "recorded_at": "2026-07-01T08:42:00+00:00",
+        },
+    )
+    assert snapshot.status_code == 201
+
+    income = client.post(
+        "/api/v1/transactions",
+        json={
+            "account_id": account["id"],
+            "date": "2026-07-02",
+            "amount": "12500000",
+            "type": "INCOME",
+            "category": "SALARY",
+            "note": "Salary after snapshot",
+        },
+    )
+    assert income.status_code == 201
+    expense = client.post(
+        "/api/v1/transactions",
+        json={
+            "account_id": account["id"],
+            "date": "2026-07-03",
+            "amount": "48000",
+            "type": "EXPENSE",
+            "category": "FOOD",
+            "note": "Expense after snapshot",
+        },
+    )
+    assert expense.status_code == 201
+
     # ── Assert ────────────────────────────────
     # snapshot = 32,100,000
     # + income  = 12,500,000
@@ -65,6 +108,82 @@ def test_networth_with_transactions_after_snapshot(
     assert response.status_code == 200
     data = response.json()
     assert data["total"] == "44552000.00"
+
+
+def test_transfer_changes_balances_after_latest_snapshot(client):
+    bca = client.post(
+        "/api/v1/accounts",
+        json={
+            "name": "BCA Transfer Bug",
+            "bank": "BCA",
+            "type": "SAVINGS",
+            "color": "#0066AE",
+            "currency": "IDR",
+        },
+    ).json()
+    cash = client.post(
+        "/api/v1/accounts",
+        json={
+            "name": "Cash Transfer Bug",
+            "bank": "CASH",
+            "type": "SAVINGS",
+            "color": "#0066AE",
+            "currency": "IDR",
+        },
+    ).json()
+
+    snapshot = client.post(
+        "/api/v1/balances",
+        json={
+            "account_id": bca["id"],
+            "amount": "543670.65",
+            "recorded_at": "2026-11-28T08:42:00+00:00",
+        },
+    )
+    assert snapshot.status_code == 201
+
+    income = client.post(
+        "/api/v1/transactions",
+        json={
+            "account_id": cash["id"],
+            "date": "2026-11-28",
+            "amount": "76000",
+            "type": "INCOME",
+            "category": "OTHER",
+            "note": "Cash income",
+        },
+    )
+    assert income.status_code == 201
+
+    transfer = client.post(
+        "/api/v1/transactions/transfer",
+        json={
+            "from_account_id": bca["id"],
+            "to_account_id": cash["id"],
+            "date": "2026-11-29",
+            "amount": "400000",
+            "note": "Manual BCA to Cash",
+        },
+    )
+    assert transfer.status_code == 201
+    assert [leg["direction"] for leg in transfer.json()] == ["OUT", "IN"]
+
+    bca_balance = client.get(f"/api/v1/balances/{bca['id']}/latest")
+    cash_balance = client.get(f"/api/v1/balances/{cash['id']}/latest")
+    networth = client.get("/api/v1/analytics/networth")
+
+    assert bca_balance.status_code == cash_balance.status_code == 200
+    assert bca_balance.json()["amount"] == "143670.65"
+    assert cash_balance.json()["amount"] == "476000.00"
+
+    assert networth.status_code == 200
+    per_account = {
+        account["account_id"]: account["balance"]
+        for account in networth.json()["per_account"]
+    }
+    assert per_account[bca["id"]] == "143670.65"
+    assert per_account[cash["id"]] == "476000.00"
+    assert networth.json()["total"] == "619670.65"
 
 
 def test_networth_no_snapshot_account(client, sample_account):
@@ -78,9 +197,7 @@ def test_networth_no_snapshot_account(client, sample_account):
     assert data["per_account"][0]["balance"] == "0.00"
 
 
-def test_networth_manual_expense_same_day_as_latest_snapshot_does_not_double_count(
-    client,
-):
+def test_networth_ignores_transactions_on_latest_snapshot_date(client):
     response = client.post(
         "/api/v1/accounts",
         json={
@@ -98,6 +215,7 @@ def test_networth_manual_expense_same_day_as_latest_snapshot_does_not_double_cou
         json={
             "account_id": account["id"],
             "amount": "10000",
+            "recorded_at": "2026-09-01T08:42:00+00:00",
         },
     )
     assert response.status_code == 201
@@ -131,8 +249,55 @@ def test_networth_manual_expense_same_day_as_latest_snapshot_does_not_double_cou
     response = client.get("/api/v1/analytics/networth")
     assert response.status_code == 200
     data = response.json()
-    assert data["total"] == "13000.00"
-    assert data["per_account"][0]["balance"] == "13000.00"
+    assert data["total"] == "10000.00"
+    assert data["per_account"][0]["balance"] == "10000.00"
+
+
+def test_snapshot_cutoff_uses_transaction_dates_strictly_after_snapshot_day(client):
+    account = client.post(
+        "/api/v1/accounts",
+        json={
+            "name": "Snapshot Boundary",
+            "bank": "BCA",
+            "type": "SAVINGS",
+            "color": "#0066AE",
+            "currency": "IDR",
+        },
+    ).json()
+    snapshot = client.post(
+        "/api/v1/balances",
+        json={
+            "account_id": account["id"],
+            "amount": "1000",
+            "recorded_at": "2026-11-28T18:00:00+00:00",
+        },
+    )
+    assert snapshot.status_code == 201
+
+    for txn_date, amount, note in (
+        ("2026-11-28", "100", "Before snapshot day"),
+        ("2026-11-29", "200", "On snapshot day in WIB"),
+        ("2026-11-30", "300", "After snapshot day"),
+    ):
+        response = client.post(
+            "/api/v1/transactions",
+            json={
+                "account_id": account["id"],
+                "date": txn_date,
+                "amount": amount,
+                "type": "INCOME",
+                "category": "OTHER",
+                "note": note,
+            },
+        )
+        assert response.status_code == 201
+
+    latest = client.get(f"/api/v1/balances/{account['id']}/latest")
+    networth = client.get("/api/v1/analytics/networth")
+
+    assert latest.status_code == networth.status_code == 200
+    assert latest.json()["amount"] == "1300.00"
+    assert networth.json()["per_account"][0]["balance"] == "1300.00"
 
 
 def test_networth_counts_transactions_when_no_snapshot_exists(client, sample_account):

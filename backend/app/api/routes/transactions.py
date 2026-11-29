@@ -4,13 +4,12 @@ from datetime import date
 from decimal import Decimal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from sqlalchemy import func
 
 from app.core.dependencies import CurrentUser, DbSession
 from app.core.rate_limit import transactions_limit
+from app.services.balances import compute_current_balance
 from app.models.models import (
     Account,
-    Balance,
     CategoryEnum,
     Transaction,
     TransactionTypeEnum,
@@ -52,88 +51,6 @@ def make_transfer_ref_id(
         f"{fee or 0}:{note or ''}"
     )
     return hashlib.sha256(raw.encode()).hexdigest()
-
-
-def compute_current_balance(db: DbSession, user_id: int, account_id: int) -> Decimal:
-    """
-    Computes an account's current balance live from transaction history.
-
-    Balance = latest manual checkpoint (if any) + net effect of every
-    transaction recorded on/after that checkpoint's date.
-
-    This replaces the old append-only "apply a delta on every mutation"
-    approach. There is nothing to keep in sync — the balance is always
-    derived fresh from the actual Transaction rows, so editing or deleting
-    a transaction automatically produces the correct balance with no
-    separate reversal bookkeeping required.
-    """
-    latest_checkpoint = (
-        db.query(Balance)
-        .filter(Balance.account_id == account_id, Balance.user_id == user_id)
-        .order_by(Balance.recorded_at.desc(), Balance.id.desc())
-        .first()
-    )
-
-    checkpoint_amount = latest_checkpoint.amount if latest_checkpoint else Decimal("0")
-    checkpoint_date = (
-        latest_checkpoint.recorded_at.date()
-        if latest_checkpoint and hasattr(latest_checkpoint.recorded_at, "date")
-        else (latest_checkpoint.recorded_at if latest_checkpoint else date.min)
-    )
-
-    income_sum = (
-        db.query(func.coalesce(func.sum(Transaction.amount), 0))
-        .filter(
-            Transaction.account_id == account_id,
-            Transaction.user_id == user_id,
-            Transaction.type == TransactionTypeEnum.INCOME,
-            Transaction.date >= checkpoint_date,
-        )
-        .scalar()
-    )
-
-    expense_sum = (
-        db.query(func.coalesce(func.sum(Transaction.amount), 0))
-        .filter(
-            Transaction.account_id == account_id,
-            Transaction.user_id == user_id,
-            Transaction.type == TransactionTypeEnum.EXPENSE,
-            Transaction.date >= checkpoint_date,
-        )
-        .scalar()
-    )
-
-    transfer_out_sum = (
-        db.query(func.coalesce(func.sum(Transaction.amount), 0))
-        .filter(
-            Transaction.account_id == account_id,
-            Transaction.user_id == user_id,
-            Transaction.type == TransactionTypeEnum.TRANSFER,
-            Transaction.direction == TransferDirectionEnum.OUT,
-            Transaction.date >= checkpoint_date,
-        )
-        .scalar()
-    )
-
-    transfer_in_sum = (
-        db.query(func.coalesce(func.sum(Transaction.amount), 0))
-        .filter(
-            Transaction.account_id == account_id,
-            Transaction.user_id == user_id,
-            Transaction.type == TransactionTypeEnum.TRANSFER,
-            Transaction.direction == TransferDirectionEnum.IN,
-            Transaction.date >= checkpoint_date,
-        )
-        .scalar()
-    )
-
-    return (
-        checkpoint_amount
-        + income_sum
-        - expense_sum
-        + transfer_in_sum
-        - transfer_out_sum
-    )
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────

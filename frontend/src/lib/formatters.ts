@@ -60,6 +60,26 @@ export const formatDateShort = (dateStr: string): string => {
   return `${day}/${month}/${year}`;
 };
 
+export const getJakartaCalendarDate = (dateTime: string): string => {
+  const utcDateTime = /(?:Z|[+-]\d{2}:\d{2})$/i.test(dateTime)
+    ? dateTime
+    : `${dateTime}Z`;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(utcDateTime));
+  const year = parts.find((part) => part.type === "year")?.value;
+  const month = parts.find((part) => part.type === "month")?.value;
+  const day = parts.find((part) => part.type === "day")?.value;
+
+  if (!year || !month || !day) {
+    throw new Error("Unable to determine Jakarta calendar date");
+  }
+  return `${year}-${month}-${day}`;
+};
+
 export const formatMonth = (monthStr: string): string => {
   // "2026-08" → "Agustus 2026"
   const [year, month] = monthStr.split("-");
