@@ -27,23 +27,23 @@
 
 ## 5. Pending for step 3
 
-- [ ] 5.1 `get_current_user` compares token_version with users.token_version.
-- [ ] 5.2 Origin validation middleware checks allowed origins for write
+- [x] 5.1 `get_current_user` compares token_version with users.token_version.
+- [x] 5.2 Origin validation middleware checks allowed origins for write
   requests and skips safe methods.
-- [ ] 5.3 Admin key uses `hmac.compare_digest`.
-- [ ] 5.4 Remove `auth_utils.py` compatibility facade.
+- [x] 5.3 Admin key uses `hmac.compare_digest`.
+- [x] 5.4 Remove `auth_utils.py` compatibility facade.
 
 ## Step 3 exit criteria
 
-- [ ] Every module currently skipped by `pytest.skip(...,
+- [x] Every module currently skipped by `pytest.skip(...,
   allow_module_level=True)` is re-enabled against the new contract or
   replaced by an equivalent test module. No test is deleted without a stated
   reason in the change.
-- [ ] The BCA -> Cash 400,000 characterization case is live again and passes
+- [x] The BCA -> Cash 400,000 characterization case is live again and passes
   against the new ledger contract.
-- [ ] The USD display/net-worth case is live again and verifies native USD and
+- [x] The USD display/net-worth case is live again and verifies native USD and
   IDR values.
-- [ ] The negative-expense case is a normal test with no xfail. It verifies
+- [x] The negative-expense case is a normal test with no xfail. It verifies
   rejection at both the service boundary and the database CHECK level.
-- [ ] The full backend suite is green with no module-level skips and no
+- [x] The full backend suite is green with no module-level skips and no
   expected-failure markers for schema-coupled behavior.

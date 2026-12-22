@@ -1,210 +1,138 @@
-import pytest
+from datetime import datetime, timedelta
+from decimal import Decimal
 
-pytest.skip(
-    "Step 2 schema-only: old balance routes are replaced in step 3",
-    allow_module_level=True,
-)
-
-
-def test_create_balance(client, sample_account):
-    # ── Arrange ───────────────────────────────
-    payload = {
-        "account_id": sample_account["id"],
-        "amount": "32100000",
-    }
-
-    # ── Act ───────────────────────────────────
-    response = client.post("/api/v1/balances", json=payload)
-
-    # ── Assert ────────────────────────────────
-    assert response.status_code == 201
-    data = response.json()
-    assert data["account_id"] == sample_account["id"]
-    assert data["amount"] == "32100000.00"
-    assert data["id"] is not None
-    assert data["recorded_at"] is not None
+from app.core.time import today_in_jakarta
+from app.models.models import Transaction
 
 
-def test_create_balance_account_not_found(client):
-    # ── Arrange ───────────────────────────────
-    payload = {
-        "account_id": 999,
-        "amount": "32100000",
-    }
-
-    # ── Act ───────────────────────────────────
-    response = client.post("/api/v1/balances", json=payload)
-
-    # ── Assert ────────────────────────────────
-    assert response.status_code == 404
-    assert response.json()["error"] == "Account not found"
-
-
-def test_create_balance_rejects_negative_amount(client, sample_account):
-    response = client.post(
-        "/api/v1/balances",
-        json={"account_id": sample_account["id"], "amount": "-1000"},
+def test_current_balance_starts_at_zero(client, sample_account):
+    response = client.get(
+        f"/api/v1/accounts/{sample_account['id']}/balance"
     )
 
-    assert response.status_code == 400
-    assert "negative" in response.json()["error"].lower()
-
-
-def test_list_balances(client, sample_balance):
-    # ── Act ───────────────────────────────────
-    response = client.get("/api/v1/balances")
-
-    # ── Assert ────────────────────────────────
-    assert response.status_code == 200
-    data = response.json()
-    assert len(data) == 2
-    assert data[0]["amount"] == "32100000.00"
-    assert any(item["amount"] == "0.00" for item in data)
-
-
-def test_list_balances_empty(client):
-    # ── Act ───────────────────────────────────
-    response = client.get("/api/v1/balances")
-
-    # ── Assert ────────────────────────────────
-    assert response.status_code == 200
-    assert response.json() == []
-
-
-def test_list_balances_filter_by_account(client, sample_account, sample_balance):
-    # ── Act ───────────────────────────────────
-    response = client.get(f"/api/v1/balances?account_id={sample_account['id']}")
-
-    # ── Assert ────────────────────────────────
-    assert response.status_code == 200
-    data = response.json()
-    assert len(data) == 2
-    assert data[0]["account_id"] == sample_account["id"]
-    assert any(item["amount"] == "0.00" for item in data)
-
-
-def test_list_balances_filter_wrong_account(client, sample_balance):
-    # ── Act ───────────────────────────────────
-    response = client.get("/api/v1/balances?account_id=999")
-
-    # ── Assert ────────────────────────────────
-    assert response.status_code == 200
-    assert response.json() == []
-
-
-def test_get_latest_balance(client, sample_account, sample_balance):
-    # ── Act ───────────────────────────────────
-    response = client.get(f"/api/v1/balances/{sample_account['id']}/latest")
-
-    # ── Assert ────────────────────────────────
     assert response.status_code == 200
     data = response.json()
     assert data["account_id"] == sample_account["id"]
-    assert data["amount"] == "32100000.00"
+    assert data["currency"] == "IDR"
+    assert data["balance"] == "0.00"
+    as_of = datetime.fromisoformat(data["as_of"].replace("Z", "+00:00"))
+    assert as_of.utcoffset() == timedelta(0)
 
 
-def test_get_latest_balance_returns_most_recent(client, sample_account):
-    # ── Arrange — create two snapshots ────────
-    client.post("/api/v1/balances", json={
-        "account_id": sample_account["id"],
-        "amount": "10000000",
-    })
-    client.post("/api/v1/balances", json={
-        "account_id": sample_account["id"],
-        "amount": "20000000",  # more recent
-    })
+def test_adjust_reported_balance_creates_signed_ledger_entry(
+    client, sample_account
+):
+    response = client.post(
+        f"/api/v1/accounts/{sample_account['id']}/balance-adjustments",
+        json={"reported_balance": "150000", "note": "Bank statement"},
+    )
 
-    # ── Act ───────────────────────────────────
-    response = client.get(f"/api/v1/balances/{sample_account['id']}/latest")
+    assert response.status_code == 201
+    adjustment = response.json()
+    assert adjustment["type"] == "ADJUSTMENT"
+    assert adjustment["amount"] == "150000.00"
+    assert adjustment["note"] == "Bank statement"
 
-    # ── Assert ────────────────────────────────
+    balance = client.get(
+        f"/api/v1/accounts/{sample_account['id']}/balance"
+    )
+    assert balance.json()["balance"] == "150000.00"
+
+
+def test_adjustment_can_reduce_reported_balance(client, sample_account):
+    path = f"/api/v1/accounts/{sample_account['id']}/balance-adjustments"
+    first = client.post(path, json={"reported_balance": "150000"})
+    second = client.post(path, json={"reported_balance": "100000"})
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert second.json()["amount"] == "-50000.00"
+    balance = client.get(
+        f"/api/v1/accounts/{sample_account['id']}/balance"
+    )
+    assert balance.json()["balance"] == "100000.00"
+
+
+def test_zero_difference_adjustment_creates_no_row(
+    client, sample_account, db
+):
+    response = client.post(
+        f"/api/v1/accounts/{sample_account['id']}/balance-adjustments",
+        json={"reported_balance": "0"},
+    )
+
     assert response.status_code == 200
-    assert response.json()["amount"] == "20000000.00"
+    assert response.json() is None
+    assert db.query(Transaction).count() == 0
 
 
-def test_get_latest_balance_account_not_found(client):
-    # ── Act ───────────────────────────────────
-    response = client.get("/api/v1/balances/999/latest")
+def test_adjustment_rejects_negative_reported_balance(client, sample_account):
+    response = client.post(
+        f"/api/v1/accounts/{sample_account['id']}/balance-adjustments",
+        json={"reported_balance": "-1"},
+    )
 
-    # ── Assert ────────────────────────────────
+    assert response.status_code == 422
+
+
+def test_balance_endpoint_hides_foreign_accounts(client, db):
+    from app.models.models import Account, AccountTypeEnum, BankEnum, User
+
+    other_user = User(
+        username="balance-owner",
+        password_hash="unused",
+        display_name="Balance Owner",
+    )
+    db.add(other_user)
+    db.flush()
+    account = Account(
+        user_id=other_user.id,
+        name="Private account",
+        bank=BankEnum.BCA,
+        type=AccountTypeEnum.SAVINGS,
+        color="#0066AE",
+    )
+    db.add(account)
+    db.commit()
+
+    response = client.get(f"/api/v1/accounts/{account.id}/balance")
     assert response.status_code == 404
-    assert response.json()["error"] == "Account not found"
 
 
-def test_get_latest_balance_no_snapshot(client, sample_account):
-    # Account creation now always seeds a zero-value snapshot.
-    response = client.get(f"/api/v1/balances/{sample_account['id']}/latest")
+def test_current_balance_excludes_future_dated_transactions(
+    client, sample_account, db
+):
+    from app.models.models import (
+        CategoryEnum,
+        CurrencyEnum,
+        TransactionTypeEnum,
+    )
 
+    future_date = today_in_jakarta() + timedelta(days=1)
+    db.add(
+        Transaction(
+            user_id=1,
+            account_id=sample_account["id"],
+            date=future_date,
+            amount=Decimal("1000"),
+            type=TransactionTypeEnum.INCOME,
+            category=CategoryEnum.OTHER,
+            note="Future income",
+            currency=CurrencyEnum.IDR,
+        )
+    )
+    db.commit()
+
+    response = client.get(
+        f"/api/v1/accounts/{sample_account['id']}/balance"
+    )
     assert response.status_code == 200
-    assert response.json()["amount"] == "0.00"
+    assert response.json()["balance"] == "0.00"
 
 
-def test_create_balance_duplicate_timestamp(client, sample_account):
-    """Test that balance allows duplicate timestamps (no unique constraint)."""
-    from datetime import datetime, timezone
-    
-    # ── Arrange ───────────────────────────────
-    now = datetime.now(timezone.utc)
-    same_timestamp = now.isoformat()
-    
-    payload1 = {
-        "account_id": sample_account["id"],
-        "amount": "10000000",
-        "recorded_at": same_timestamp,
-    }
-    payload2 = {
-        "account_id": sample_account["id"],
-        "amount": "15000000",
-        "recorded_at": same_timestamp,
-    }
-
-    # ── Act — Create first balance ──────────
-    response1 = client.post("/api/v1/balances", json=payload1)
-
-    # ── Assert — First balance created ──────
-    assert response1.status_code == 201
-    balance1_id = response1.json()["id"]
-
-    # ── Act — Create second balance at same time ──
-    response2 = client.post("/api/v1/balances", json=payload2)
-
-    # ── Assert — Second balance also created ──
-    assert response2.status_code == 201
-    balance2_id = response2.json()["id"]
-    assert balance2_id != balance1_id
-
-    # ── Verify — Both balances exist along with the account's seeded zero snapshot ────────
-    list_response = client.get(f"/api/v1/balances?account_id={sample_account['id']}")
-    assert list_response.status_code == 200
-    assert len(list_response.json()) == 3
-
-
-def test_get_latest_balance_with_duplicates(client, sample_account):
-    """Test that latest balance returns one snapshot even with duplicates at same time."""
-    from datetime import datetime, timezone
-    
-    # ── Arrange ───────────────────────────────
-    now = datetime.now(timezone.utc)
-    same_timestamp = now.isoformat()
-    
-    # Create two balance snapshots at the exact same timestamp
-    client.post("/api/v1/balances", json={
-        "account_id": sample_account["id"],
-        "amount": "5000000",
-        "recorded_at": same_timestamp,
-    })
-    client.post("/api/v1/balances", json={
-        "account_id": sample_account["id"],
-        "amount": "10000000",
-        "recorded_at": same_timestamp,
-    })
-
-    # ── Act ───────────────────────────────────
-    response = client.get(f"/api/v1/balances/{sample_account['id']}/latest")
-
-    # ── Assert ────────────────────────────────
-    assert response.status_code == 200
-    data = response.json()
-    # Should return one of the two (order determined by database insertion order)
-    assert data["account_id"] == sample_account["id"]
-    assert data["amount"] in ["5000000.00", "10000000.00"]
+def test_legacy_balance_snapshot_routes_are_removed(client):
+    assert client.get("/api/v1/balances").status_code == 404
+    assert client.post(
+        "/api/v1/balances",
+        json={"account_id": 1, "amount": "100"},
+    ).status_code == 404

@@ -194,6 +194,20 @@ def test_migration_fixture_verifier_passes(migrated_fixture):
     )
 
 
+def test_null_original_metadata_does_not_add_note_suffix(migrated_fixture):
+    _, after_db = migrated_fixture
+    connection = sqlite3.connect(after_db)
+    try:
+        note = connection.execute(
+            "SELECT note FROM transactions WHERE id = 2"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+
+    assert note == "Expense"
+    assert "Original:" not in note
+
+
 def test_verifier_fails_for_flipped_transfer_sign(migrated_fixture, tmp_path):
     before_db, after_db = migrated_fixture
     corrupted = tmp_path / "flipped.db"

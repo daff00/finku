@@ -1,10 +1,3 @@
-import pytest
-
-pytest.skip(
-    "Step 2 schema-only: transaction/balance/analytics/import rate-limit tests use old routes",
-    allow_module_level=True,
-)
-
 from app.core.config import settings
 
 
@@ -24,14 +17,18 @@ def test_transactions_rate_limit(client):
     assert response.status_code == 429
 
 
-def test_balances_rate_limit(client):
-    limit = _parse_rate_limit(settings.API_RATE_LIMIT)
+def test_current_balance_rate_limit(client, sample_account):
+    limit = _parse_rate_limit(settings.ACCOUNTS_RATE_LIMIT)
 
-    for _ in range(limit):
-        response = client.get("/api/v1/balances")
+    for _ in range(limit - 1):
+        response = client.get(
+            f"/api/v1/accounts/{sample_account['id']}/balance"
+        )
         assert response.status_code == 200
 
-    response = client.get("/api/v1/balances")
+    response = client.get(
+        f"/api/v1/accounts/{sample_account['id']}/balance"
+    )
     assert response.status_code == 429
 
 
@@ -58,14 +55,14 @@ def test_imports_rate_limit(client, sample_account):
 
     for _ in range(limit):
         response = client.post(
-            "/api/v1/import/",
+            "/api/v1/import",
             data=import_data,
             files=import_files,
         )
         assert response.status_code != 429
 
     response = client.post(
-        "/api/v1/import/",
+        "/api/v1/import",
         data=import_data,
         files=import_files,
     )

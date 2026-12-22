@@ -1,10 +1,3 @@
-import pytest
-
-pytest.skip(
-    "Step 2 schema-only: health route imports old schema-coupled app routes",
-    allow_module_level=True,
-)
-
 from sqlalchemy.exc import OperationalError
 
 

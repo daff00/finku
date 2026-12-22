@@ -68,7 +68,9 @@ for key in SECRET_KEY JWT_SECRET_KEY ADMIN_SECRET_KEY; do
 done
 ```
 
-Replace the example hostname in `backend/.env`'s `ALLOWED_ORIGINS` with the deployed origin. For local use, `http://localhost:8080` is sufficient. The published frontend port defaults to `8080`; set `FINKU_PORT` in the root `.env` to change it.
+Replace the example hostname in `backend/.env`'s `ALLOWED_ORIGINS` with the deployed browser origin (scheme, hostname, and any non-default port; no path). For local use, `http://localhost:8080` is sufficient. Unsafe API requests require an exact matching `Origin`; missing or unlisted origins receive HTTP 403. Safe `GET`, `HEAD`, and `OPTIONS` requests skip this check. The published frontend port defaults to `8080`; set `FINKU_PORT` in the root `.env` to change it.
+
+Login attempts are limited independently for each client IP and normalized username. The default is `10/minute`; set `LOGIN_RATE_LIMIT` in `backend/.env` to change it.
 
 ### Start and check
 

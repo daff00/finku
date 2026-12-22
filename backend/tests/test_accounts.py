@@ -1,14 +1,4 @@
-from datetime import datetime, timezone
-from decimal import Decimal
-
-import pytest
-
-pytest.skip(
-    "Step 2 schema-only: old account routes and Balance model are replaced in step 3",
-    allow_module_level=True,
-)
-
-from app.models.models import Account, Balance
+from app.models.models import Account, Transaction
 
 
 def test_create_account(client):
@@ -49,7 +39,7 @@ def test_create_account_missing_required_fields(client):
     assert response.json()["error"] == "Validation error"
 
 
-def test_create_account_auto_creates_zero_balance_snapshot(client, db):
+def test_create_account_starts_with_zero_ledger_balance(client):
     payload = {
         "name": "BCA Zero",
         "bank": "BCA",
@@ -62,49 +52,23 @@ def test_create_account_auto_creates_zero_balance_snapshot(client, db):
     assert create_response.status_code == 201
     account_id = create_response.json()["id"]
 
-    latest_balance = client.get(f"/api/v1/balances/{account_id}/latest")
-    assert latest_balance.status_code == 200
-    assert latest_balance.json()["amount"] == "0.00"
+    current_balance = client.get(f"/api/v1/accounts/{account_id}/balance")
+    assert current_balance.status_code == 200
+    assert current_balance.json()["balance"] == "0.00"
 
-    account = db.query(Account).filter(Account.id == account_id).one()
-    snapshot = db.query(Balance).filter(Balance.account_id == account_id).one()
-    assert snapshot.user_id == account.user_id
-    assert snapshot.amount == Decimal("0.00")
-    assert snapshot.recorded_at.replace(tzinfo=timezone.utc) == datetime(
-        1970, 1, 1, tzinfo=timezone.utc
+
+def test_create_account_does_not_create_synthetic_ledger_rows(client, db):
+    response = client.post(
+        "/api/v1/accounts",
+        json={
+            "name": "BCA No Baseline",
+            "bank": "BCA",
+            "type": "SAVINGS",
+            "color": "#0066AE",
+        },
     )
-
-
-def test_create_account_rolls_back_if_baseline_creation_fails(
-    client, db, monkeypatch
-):
-    def fail_baseline_creation(*args, **kwargs):
-        raise RuntimeError("baseline creation failed")
-
-    monkeypatch.setattr(
-        "app.api.routes.accounts.Balance", fail_baseline_creation
-    )
-
-    with pytest.raises(RuntimeError, match="baseline creation failed"):
-        client.post(
-            "/api/v1/accounts",
-            json={
-                "name": "BCA Atomic Failure",
-                "bank": "BCA",
-                "type": "SAVINGS",
-                "color": "#0066AE",
-                "currency": "IDR",
-            },
-        )
-
-    db.rollback()
-    assert (
-        db.query(Account)
-        .filter(Account.name == "BCA Atomic Failure")
-        .count()
-        == 0
-    )
-    assert db.query(Balance).count() == 0
+    assert response.status_code == 201
+    assert db.query(Transaction).count() == 0
 
 
 def test_create_account_duplicate_name(client):
@@ -121,7 +85,7 @@ def test_create_account_duplicate_name(client):
 
     second = client.post("/api/v1/accounts", json=payload)
     assert second.status_code == 409
-    assert "Duplicate account" in second.json()["error"]
+    assert "already exists" in second.json()["error"]
 
 
 def test_create_account_duplicate_name_with_different_currency(client):
@@ -268,7 +232,7 @@ def test_delete_account_with_transactions(client, sample_account, sample_transac
 
     # ── Assert ────────────────────────────────
     assert response.status_code == 409
-    assert response.json()["error"] == "Cannot delete account with existing transactions"
+    assert response.json()["error"] == "Cannot delete an account with ledger entries"
 
 
 def test_create_pocket_with_valid_parent(client, sample_account):
@@ -306,7 +270,7 @@ def test_create_pocket_with_invalid_parent(client):
 
     # ── Assert ────────────────────────────────
     assert response.status_code == 404
-    assert response.json()["error"] == "Parent account not found"
+    assert response.json()["error"] == "Account not found"
 
 
 def test_get_account_transactions(client, sample_account, sample_transaction):

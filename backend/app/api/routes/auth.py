@@ -1,22 +1,37 @@
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+import hmac
+
+from fastapi import APIRouter, Depends, Header, Request, Response
 from fastapi.security import OAuth2PasswordRequestForm
 
-from app.core.auth_utils import create_access_token, hash_password, verify_password
 from app.core.config import settings
 from app.core.dependencies import CurrentUser, DbSession
-from app.core.rate_limit import limiter
-from app.models.models import User
-from app.schemas.schemas import (
-    PasswordChange,
-    ProfileUpdate,
-    TokenOut,
-    UserCreate,
-    UserOut,
+from app.core.errors import (
+    ConflictError,
+    ForbiddenError,
+    UnauthenticatedError,
+    ValidationError,
 )
+from app.core.rate_limit import limiter, login_limit
+from app.core.security import (
+    bump_token_version,
+    clear_auth_cookie,
+    create_access_token,
+    set_auth_cookie,
+)
+from app.core.passwords import hash_password, verify_password
+from app.models.models import User
+from app.schemas.schemas import PasswordChange, ProfileUpdate, UserCreate, UserOut
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-
 auth_limit = limiter.shared_limit("10/hour", scope="auth")
+
+
+def get_login_form(
+    request: Request,
+    form: OAuth2PasswordRequestForm = Depends(),
+) -> OAuth2PasswordRequestForm:
+    request.state.login_username = form.username.strip().casefold()
+    return form
 
 
 @router.post("/register", response_model=UserOut, status_code=201)
@@ -28,24 +43,15 @@ def register(
     db: DbSession,
     x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
 ):
-    """
-    Create a new user.
-    Strictly invite-only / admin registration: requires X-Admin-Key matching ADMIN_SECRET_KEY.
-    """
-    if x_admin_key != settings.ADMIN_SECRET_KEY:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden — invalid admin key",
-        )
+    if not hmac.compare_digest(
+        x_admin_key or "",
+        settings.ADMIN_SECRET_KEY,
+    ):
+        raise ForbiddenError("Invalid admin key")
 
-    existing = db.query(User).filter(
-        User.username == payload.username
-    ).first()
-    if existing:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Username already taken",
-        )
+    existing = db.query(User).filter(User.username == payload.username).first()
+    if existing is not None:
+        raise ConflictError("Username already taken")
 
     user = User(
         username=payload.username,
@@ -58,69 +64,38 @@ def register(
     return user
 
 
-@router.post("/login", response_model=TokenOut)
+@router.post("/login")
+@login_limit
 def login(
+    request: Request,
+    response: Response,
     db: DbSession,
-    form: OAuth2PasswordRequestForm = Depends(),
+    form: OAuth2PasswordRequestForm = Depends(get_login_form),
 ):
-    """
-    Login with username + password.
-    Returns JWT access token.
-    Accepts form-data (required by OAuth2 standard).
-    """
-    # 1. find user by username
-    user = db.query(User).filter(
-        User.username == form.username
-    ).first()
-
-    # 2. verify user exists and password is correct
-    if not user or not verify_password(form.password, user.password_hash):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect username or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    # 3. check user is active
+    user = db.query(User).filter(User.username == form.username).first()
+    if user is None or not verify_password(form.password, user.password_hash):
+        raise UnauthenticatedError("Incorrect username or password")
     if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Account is inactive",
-        )
+        raise ForbiddenError("Account is inactive")
 
-    # 4. create and return JWT token
-    token = create_access_token({"sub": user.username})
-    return TokenOut(access_token=token)
+    token = create_access_token(
+        {"sub": user.username},
+        token_version=user.token_version,
+    )
+    set_auth_cookie(response, token)
+    return {"message": "Login successful"}
 
 
 @router.post("/logout")
-def logout(current_user: CurrentUser):
-    """
-    Logout endpoint.
-    JWT is stateless so we just return success.
-    Token invalidation can be added later with a blocklist.
-    """
-    return {"message": f"Successfully logged out — goodbye {current_user.display_name}!"}
-
-
-@router.post("/refresh", response_model=TokenOut)
-def refresh(current_user: CurrentUser):
-    """
-    Refresh JWT token.
-    Requires valid existing token.
-    Returns a new token with fresh expiry.
-    """
-    token = create_access_token({"sub": current_user.username})
-    return TokenOut(access_token=token)
+def logout(current_user: CurrentUser, response: Response):
+    clear_auth_cookie(response)
+    return {"message": "Logged out"}
 
 
 @router.get("/me", response_model=UserOut)
 def get_me(current_user: CurrentUser):
-    """
-    Returns the currently authenticated user's info.
-    Useful for frontend to know who is logged in.
-    """
     return current_user
+
 
 @router.patch("/me", response_model=UserOut)
 def update_profile(
@@ -128,10 +103,6 @@ def update_profile(
     current_user: CurrentUser,
     db: DbSession,
 ):
-    """
-    Update the current user's display name.
-    Username is intentionally NOT editable — it's the fixed login identifier.
-    """
     current_user.display_name = payload.display_name
     db.commit()
     db.refresh(current_user)
@@ -147,23 +118,12 @@ def change_password(
     current_user: CurrentUser,
     db: DbSession,
 ):
-    """
-    Change the current user's password.
-    Requires the correct current password before allowing the change.
-    """
     if not verify_password(payload.current_password, current_user.password_hash):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Current password is incorrect",
-        )
-
+        raise UnauthenticatedError("Current password is incorrect")
     if payload.new_password == payload.current_password:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="New password must be different from current password",
-        )
+        raise ValidationError("New password must be different from current password")
 
     current_user.password_hash = hash_password(payload.new_password)
+    current_user.token_version = bump_token_version(current_user.token_version)
     db.commit()
-
     return {"message": "Password changed successfully"}

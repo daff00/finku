@@ -1,31 +1,10 @@
-"""
-Base parser — shared logic for all bank statement parsers.
+"""Base parser data structures and parsing utilities."""
 
-Every bank parser inherits from BaseParser and implements:
-    parse(file_bytes: bytes) -> list[ParsedTransaction]
-
-The base class handles:
-    - Deduplication via ref_id hash
-    - Saving to database
-    - Returning import results
-"""
-
-import hashlib
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
-from sqlalchemy.orm import Session
-
-from app.services.balances import compute_current_balance
-from app.models.models import (
-    Balance,
-    CategoryEnum,
-    CurrencyEnum,
-    SourceEnum,
-    Transaction,
-    TransactionTypeEnum,
-)
+from app.models.models import CategoryEnum, CurrencyEnum, TransactionTypeEnum
 
 # ── Data Classes ──────────────────────────────────────────────────────────────
 
@@ -43,127 +22,28 @@ class ParsedTransaction:
     note: str = ""                                  # cleaned note
     category: CategoryEnum = CategoryEnum.OTHER
     currency: CurrencyEnum = CurrencyEnum.IDR
-    original_amount: Decimal | None = None
-    original_currency: CurrencyEnum | None = None
+    running_balance: Decimal | None = None
 
 
 @dataclass
 class ImportResult:
-    """Summary of an import operation."""
-    total_parsed: int           # total rows found in file
-    imported: int               # successfully imported
-    duplicates: int             # skipped — already in DB
-    errors: int                 # skipped — parse errors
-    error_details: list[str]    # list of error messages
+    """Counts and warnings returned by the import service."""
+
+    total_parsed: int
+    imported: int
+    duplicates: int
+    errors: int
+    error_details: list[str]
+    warnings: list[str]
 
 
 # ── Base Parser ───────────────────────────────────────────────────────────────
 
 class BaseParser:
-    """
-    Base class for all bank statement parsers.
-    Subclasses must implement the parse() method.
-    """
-
-    source: SourceEnum = SourceEnum.PDF
+    statement_period: tuple[date, date] | None = None
 
     def parse(self, file_bytes: bytes) -> list[ParsedTransaction]:
-        """
-        Parse raw file bytes into a list of ParsedTransaction objects.
-        Must be implemented by each bank-specific parser.
-        """
         raise NotImplementedError("Subclasses must implement parse()")
-
-    def make_ref_id(
-        self,
-        account_id: int,
-        txn_date: date,
-        amount: Decimal,
-        description: str,
-    ) -> str:
-        """
-        Generate a unique hash for deduplication.
-        Same transaction uploaded twice → same hash → skip.
-        """
-        raw = f"{account_id}:{txn_date}:{amount}:{description}"
-        return hashlib.sha256(raw.encode()).hexdigest()
-
-    def save_to_db(
-        self,
-        parsed: list[ParsedTransaction],
-        account_id: int,
-        user_id: int,
-        db: Session,
-    ) -> ImportResult:
-        """
-        Save parsed transactions to database.
-        Skips duplicates, collects errors.
-        """
-        imported = 0
-        duplicates = 0
-        errors = 0
-        error_details = []
-
-        for item in parsed:
-            try:
-                ref_id = self.make_ref_id(
-                    account_id,
-                    item.date,
-                    item.amount,
-                    item.description,
-                )
-
-                # check for duplicate
-                existing = db.query(Transaction).filter(
-                    Transaction.ref_id == ref_id
-                ).first()
-
-                if existing:
-                    duplicates += 1
-                    continue
-
-                tx = Transaction(
-                    user_id=user_id,
-                    account_id=account_id,
-                    date=item.date,
-                    amount=item.amount,
-                    type=item.type,
-                    category=item.category,
-                    note=item.note or item.description,
-                    source=self.source,
-                    currency=item.currency,
-                    ref_id=ref_id,
-                    original_amount=item.original_amount,
-                    original_currency=item.original_currency,
-                )
-                db.add(tx)
-                imported += 1
-
-            except Exception as e:
-                errors += 1
-                error_details.append(
-                    f"Row {item.date} {item.description}: {str(e)}"
-                )
-
-        db.commit()
-
-        if imported > 0:
-            db.add(
-                Balance(
-                    user_id=user_id,
-                    account_id=account_id,
-                    amount=compute_current_balance(db, user_id, account_id),
-                )
-            )
-            db.commit()
-
-        return ImportResult(
-            total_parsed=len(parsed),
-            imported=imported,
-            duplicates=duplicates,
-            errors=errors,
-            error_details=error_details,
-        )
 
 
 # ── Shared Utilities ──────────────────────────────────────────────────────────

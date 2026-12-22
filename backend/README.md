@@ -101,4 +101,12 @@ Base URL: `http://localhost:8000/api/v1`
 | `SECRET_KEY` | JWT signing key | — |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | Token expiry | `10080` (7 days) |
 | `ALLOWED_ORIGINS` | CORS allowed origins | `http://localhost:5173` |
+| `LOGIN_RATE_LIMIT` | Login attempts per client IP and normalized username | `10/minute` |
 | `ENVIRONMENT` | Runtime environment; prevents development seeding in production | `development` |
+
+`ALLOWED_ORIGINS` must list each browser origin exactly (scheme and host,
+including any non-default port, with no path). Unsafe requests require a
+matching `Origin`; missing or unlisted origins receive HTTP 403. Safe `GET`,
+`HEAD`, and `OPTIONS` requests skip this check. Set `LOGIN_RATE_LIMIT` in
+`backend/.env` to adjust the per-minute login-attempt limit for each client IP
+and normalized username.

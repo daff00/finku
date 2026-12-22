@@ -1,21 +1,22 @@
-import hashlib
-from datetime import datetime, timezone
-from decimal import Decimal
-
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 
 from app.core.dependencies import CurrentUser, DbSession
+from app.core.errors import NotFoundError
 from app.core.rate_limit import accounts_limit
-from app.models.models import Account, Balance, Transaction
-from app.schemas.schemas import AccountCreate, AccountOut, AccountUpdate
+from app.core.time import jakarta_day_start_utc, today_in_jakarta
+from app.schemas.schemas import (
+    AccountCreate,
+    AccountOut,
+    AccountUpdate,
+    BalanceAdjustmentCreate,
+    CurrentBalanceOut,
+    TransactionOut,
+)
+from app.services import accounts as account_service
+from app.services.ledger import account_balance
+from app.services.transactions import list_transactions
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
-
-
-def make_account_ref_id(user_id: int, name: str, bank: str, currency: str | None = None) -> str:
-    """Stable hash used to detect accidental duplicate account creation."""
-    raw = f"{user_id}:{name}:{bank}:{currency or ''}"
-    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 @router.get("", response_model=list[AccountOut])
@@ -25,16 +26,17 @@ def list_accounts(
     response: Response,
     current_user: CurrentUser,
     db: DbSession,
-    limit: int = 100,
-    offset: int = 0,
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
     include_inactive: bool = False,
 ):
-    query = db.query(Account).filter(Account.user_id == current_user.id)
-
-    if not include_inactive:
-        query = query.filter(Account.is_active.is_(True))
-
-    return query.order_by(Account.created_at.asc()).offset(offset).limit(limit).all()
+    return account_service.list_accounts(
+        db,
+        current_user.id,
+        include_inactive=include_inactive,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.post("", response_model=AccountOut, status_code=201)
@@ -46,57 +48,96 @@ def create_account(
     current_user: CurrentUser,
     db: DbSession,
 ):
-    # Account creation is blocked by parent ownership validation before insert.
-    # The route keeps user-scoped data isolation strict by ensuring parent ids are
-    # owned by the current user rather than creating orphaned account hierarchies.
-    account_ref_id = make_account_ref_id(
+    account = account_service.create_account(
+        db,
         current_user.id,
-        payload.name,
-        payload.bank.value,
-        payload.currency.value if payload.currency else None,
+        name=payload.name,
+        bank=payload.bank,
+        account_type=payload.type,
+        color=payload.color,
+        currency=payload.currency,
+        parent_id=payload.parent_id,
+        account_number=payload.account_number,
     )
-    existing = db.query(Account).filter(
-        Account.user_id == current_user.id,
-        Account.name == payload.name,
-        Account.bank == payload.bank,
-        Account.currency == payload.currency,
-    ).first()
-    if existing:
-        raise HTTPException(
-            status_code=409,
-            detail="Duplicate account — this account already exists",
-        )
-
-    if payload.parent_id:
-        parent = (
-            db.query(Account)
-            .filter(
-                Account.id == payload.parent_id,
-                Account.user_id == current_user.id,  # ← must belong to same user
-            )
-            .first()
-        )
-        if not parent:
-            raise HTTPException(status_code=404, detail="Parent account not found")
-
-    account = Account(
-        user_id=current_user.id,  # ← set user_id
-        **payload.model_dump(),
-    )
-    db.add(account)
-    db.flush()
-
-    zero_balance = Balance(
-        user_id=current_user.id,
-        account_id=account.id,
-        amount=Decimal("0"),
-        recorded_at=datetime(1970, 1, 1, tzinfo=timezone.utc),
-    )
-    db.add(zero_balance)
     db.commit()
     db.refresh(account)
-
     return account
+
+
+@router.get("/{account_id}/transactions", response_model=list[TransactionOut])
+@accounts_limit
+def get_account_transactions(
+    account_id: int,
+    request: Request,
+    response: Response,
+    current_user: CurrentUser,
+    db: DbSession,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    account_service.get_account(db, current_user.id, account_id)
+    return list_transactions(
+        db,
+        current_user.id,
+        account_id=account_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/{account_id}/balance", response_model=CurrentBalanceOut)
+@accounts_limit
+def get_current_balance(
+    account_id: int,
+    request: Request,
+    response: Response,
+    current_user: CurrentUser,
+    db: DbSession,
+):
+    account = account_service.get_account(db, current_user.id, account_id)
+    if not account.is_active:
+        raise NotFoundError("Account not found")
+    current_date = today_in_jakarta()
+    return CurrentBalanceOut(
+        account_id=account.id,
+        currency=account.currency,
+        balance=account_balance(
+            db,
+            current_user.id,
+            account.id,
+            as_of=current_date,
+        ),
+        as_of=jakarta_day_start_utc(current_date),
+    )
+
+
+@router.post(
+    "/{account_id}/balance-adjustments",
+    response_model=TransactionOut | None,
+)
+@accounts_limit
+def create_balance_adjustment(
+    account_id: int,
+    request: Request,
+    response: Response,
+    payload: BalanceAdjustmentCreate,
+    current_user: CurrentUser,
+    db: DbSession,
+):
+    adjustment = account_service.create_balance_adjustment(
+        db,
+        current_user.id,
+        account_id,
+        payload.reported_balance,
+        note=payload.note,
+    )
+    if adjustment is None:
+        response.status_code = 200
+        return None
+    db.commit()
+    db.refresh(adjustment)
+    response.status_code = 201
+    return adjustment
 
 
 @router.get("/{account_id}", response_model=AccountOut)
@@ -108,52 +149,7 @@ def get_account(
     current_user: CurrentUser,
     db: DbSession,
 ):
-    account = (
-        db.query(Account)
-        .filter(
-            Account.id == account_id,
-            Account.user_id == current_user.id,  # ← filter by user
-        )
-        .first()
-    )
-    if not account:
-        raise HTTPException(status_code=404, detail="Account not found")
-    return account
-
-
-@router.get("/{account_id}/transactions")
-@accounts_limit
-def get_account_transactions(
-    account_id: int,
-    request: Request,
-    response: Response,
-    current_user: CurrentUser,
-    db: DbSession,
-    limit: int = 50,
-    offset: int = 0,
-):
-    account = (
-        db.query(Account)
-        .filter(
-            Account.id == account_id,
-            Account.user_id == current_user.id,
-        )
-        .first()
-    )
-    if not account:
-        raise HTTPException(status_code=404, detail="Account not found")
-
-    return (
-        db.query(Transaction)
-        .filter(
-            Transaction.account_id == account_id,
-            Transaction.user_id == current_user.id,
-        )
-        .order_by(Transaction.date.desc())
-        .offset(offset)
-        .limit(limit)
-        .all()
-    )
+    return account_service.get_account(db, current_user.id, account_id)
 
 
 @router.patch("/{account_id}", response_model=AccountOut)
@@ -166,19 +162,12 @@ def update_account(
     current_user: CurrentUser,
     db: DbSession,
 ):
-    account = (
-        db.query(Account)
-        .filter(
-            Account.id == account_id,
-            Account.user_id == current_user.id,
-        )
-        .first()
+    account = account_service.update_account(
+        db,
+        current_user.id,
+        account_id,
+        payload.model_dump(exclude_unset=True),
     )
-    if not account:
-        raise HTTPException(status_code=404, detail="Account not found")
-
-    for field, value in payload.model_dump(exclude_none=True).items():
-        setattr(account, field, value)
     db.commit()
     db.refresh(account)
     return account
@@ -193,37 +182,6 @@ def delete_account(
     current_user: CurrentUser,
     db: DbSession,
 ):
-    # Idempotency: Fetch account if exists
-    account = (
-        db.query(Account)
-        .filter(
-            Account.id == account_id,
-            Account.user_id == current_user.id,
-        )
-        .first()
-    )
-
-    # DELETE is intentionally idempotent: retries of the same request should not
-    # surface a not-found error, and a second delete should be treated as a no-op.
-    response.status_code = 204
-    if not account or not account.is_active:
-        return response
-
-    # Check for existing transactions - this is a hard constraint
-    has_transactions = (
-        db.query(Transaction)
-        .filter(
-            Transaction.account_id == account_id,
-            Transaction.user_id == current_user.id,
-        )
-        .first()
-    )
-    if has_transactions:
-        raise HTTPException(
-            status_code=409, detail="Cannot delete account with existing transactions"
-        )
-
-    # Mark account as inactive (soft delete)
-    account.is_active = False
+    account_service.delete_account(db, current_user.id, account_id)
     db.commit()
-    return response
+    return Response(status_code=204)

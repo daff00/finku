@@ -4,28 +4,26 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-# import your enums from models
 from app.models.models import (
     AccountTypeEnum,
     BankEnum,
     CategoryEnum,
     CurrencyEnum,
     SourceEnum,
-    TransferDirectionEnum,
     TransactionTypeEnum,
 )
 
 
-# Account Schemas
 class AccountCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=100)
     bank: BankEnum
     type: AccountTypeEnum
-    color: str
+    color: str = Field(max_length=20)
     currency: CurrencyEnum = CurrencyEnum.IDR
     parent_id: int | None = None
-    account_number: str | None = None
-    
+    account_number: str | None = Field(default=None, max_length=4)
+
+
 class AccountOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -38,29 +36,38 @@ class AccountOut(BaseModel):
     currency: CurrencyEnum
     is_active: bool
     created_at: datetime
-    
+
 
 class AccountUpdate(BaseModel):
     parent_id: int | None = None
-    name: str | None = None
-    color: str | None = None
+    name: str | None = Field(default=None, max_length=100)
+    color: str | None = Field(default=None, max_length=20)
     currency: CurrencyEnum | None = None
     is_active: bool | None = None
-    
+    account_number: str | None = Field(default=None, max_length=4)
 
-# Transaction Schemas
+
+class CurrentBalanceOut(BaseModel):
+    account_id: int
+    currency: CurrencyEnum
+    balance: Decimal
+    as_of: datetime
+
+
+class BalanceAdjustmentCreate(BaseModel):
+    reported_balance: Decimal = Field(ge=0)
+    note: str = Field(default="Balance adjustment", max_length=255)
+
+
 class TransactionCreate(BaseModel):
     date: date_type
-    amount: Decimal
+    amount: Decimal = Field(gt=0)
     type: TransactionTypeEnum
     category: CategoryEnum
-    note: str = ""
-    source: SourceEnum = SourceEnum.MANUAL
+    note: str = Field(default="", max_length=255)
     currency: CurrencyEnum | None = None
     account_id: int
-    original_amount: Decimal | None = None
-    original_currency: CurrencyEnum | None = None
-    
+
 
 class TransactionOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -73,52 +80,29 @@ class TransactionOut(BaseModel):
     note: str
     source: SourceEnum
     currency: CurrencyEnum
-    ref_id: str | None
-    original_amount: Decimal | None
-    original_currency: CurrencyEnum | None
-    direction: TransferDirectionEnum | None
-    created_at : datetime
-    
+    transfer_group_id: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
 class TransactionUpdate(BaseModel):
     date: date_type | None = None
-    amount: Decimal | None = None
+    amount: Decimal | None = Field(default=None, gt=0)
     type: TransactionTypeEnum | None = None
     category: CategoryEnum | None = None
-    note: str | None = None
-    source: SourceEnum | None = None
-    currency: CurrencyEnum | None = None
-    original_amount: Decimal | None = None
-    original_currency: CurrencyEnum | None = None
+    note: str | None = Field(default=None, max_length=255)
 
 
-# Transfer Schema
 class TransferCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     from_account_id: int
     to_account_id: int
     date: date_type
-    amount: Decimal
-    note: str = ""
-    fee: Decimal = Decimal(0)
-    from_currency: CurrencyEnum | None = None
-    to_currency: CurrencyEnum | None = None
-    from_amount: Decimal | None = None
-    to_amount: Decimal | None = None
-    rate_applied: Decimal | None = None
-
-
-# Balance Schemas
-class BalanceCreate(BaseModel):
-    account_id: int
-    amount: Decimal
-    recorded_at: datetime | None = None
-
-
-class BalanceOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-    id: int
-    account_id: int
-    amount: Decimal
-    recorded_at: datetime
+    amount: Decimal | None = Field(default=None, gt=0)
+    from_amount: Decimal | None = Field(default=None, gt=0)
+    to_amount: Decimal | None = Field(default=None, gt=0)
+    fee: Decimal = Field(default=Decimal("0"), ge=0)
+    note: str = Field(default="", max_length=255)
 
 
 class ImportResultOut(BaseModel):
@@ -128,10 +112,11 @@ class ImportResultOut(BaseModel):
     duplicates: int
     errors: int
     error_details: list[str]
+    warnings: list[str]
 
 
-# Analytics Schemas
 class AccountBalanceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     account_id: int
     name: str
     bank: BankEnum
@@ -139,6 +124,7 @@ class AccountBalanceOut(BaseModel):
     currency: CurrencyEnum
     balance: Decimal
     idr_balance: Decimal
+    is_stale: bool = False
 
 
 class SpendingByAccountOut(BaseModel):
@@ -150,12 +136,13 @@ class SpendingByAccountOut(BaseModel):
 
 
 class NetWorthOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     total: Decimal
     per_account: list[AccountBalanceOut]
 
 
 class MonthlySummaryOut(BaseModel):
-    month: str          # "2026-07"
+    month: str
     income: Decimal
     expenses: Decimal
     savings: Decimal
@@ -168,25 +155,27 @@ class CategoryBreakdownOut(BaseModel):
 
 
 class ExchangeRateOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
     from_currency: str = Field(alias="from")
-    to: str
-    rate: float
+    to_currency: str = Field(alias="to")
+    rate: Decimal
     fetched_at: datetime
     cached: bool
     is_stale: bool
 
-# Auth Schemas
+
 class UserCreate(BaseModel):
-    username: str
+    username: str = Field(min_length=1, max_length=50)
     password: str
-    display_name: str
+    display_name: str = Field(min_length=1, max_length=100)
 
     @field_validator("password")
     @classmethod
-    def password_max_length(cls, v: str) -> str:
-        if len(v.encode("utf-8")) > 72:
+    def password_max_length(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
             raise ValueError("Password cannot be longer than 72 characters")
-        return v
+        return value
+
 
 class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -196,26 +185,16 @@ class UserOut(BaseModel):
     is_active: bool
     created_at: datetime
 
-class LoginRequest(BaseModel):
-    username: str
-    password: str
 
-class TokenOut(BaseModel):
-    access_token: str
-    token_type: str = "bearer"
-
-class TokenData(BaseModel):
-    username: str | None = None
-    
 class ProfileUpdate(BaseModel):
     display_name: str
 
     @field_validator("display_name")
     @classmethod
-    def display_name_not_blank(cls, v: str) -> str:
-        if not v.strip():
+    def display_name_not_blank(cls, value: str) -> str:
+        if not value.strip():
             raise ValueError("Display name cannot be empty")
-        return v.strip()
+        return value.strip()
 
 
 class PasswordChange(BaseModel):
@@ -224,9 +203,9 @@ class PasswordChange(BaseModel):
 
     @field_validator("new_password")
     @classmethod
-    def new_password_length(cls, v: str) -> str:
-        if len(v) < 8:
+    def new_password_length(cls, value: str) -> str:
+        if len(value) < 8:
             raise ValueError("Password must be at least 8 characters")
-        if len(v.encode("utf-8")) > 72:
+        if len(value.encode("utf-8")) > 72:
             raise ValueError("Password cannot be longer than 72 characters")
-        return v
+        return value

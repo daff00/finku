@@ -1,10 +1,3 @@
-import pytest
-
-pytest.skip(
-    "Step 2 schema-only: old import route and Balance model are replaced in step 3",
-    allow_module_level=True,
-)
-
 from pathlib import Path
 
 from app.models.models import Account, AccountTypeEnum, BankEnum, Transaction, User
@@ -51,7 +44,7 @@ def _load_bca_pdf_bytes() -> bytes:
 
 def test_import_bca_statement(client, sample_account, db):
     response = client.post(
-        "/api/v1/import/",
+        "/api/v1/import",
         data={
             "account_id": str(sample_account["id"]),
             "bank": "BCA",
@@ -73,9 +66,9 @@ def test_import_bca_statement(client, sample_account, db):
     assert saved_count == data["imported"]
 
 
-def test_import_bca_statement_creates_balance_snapshot(client, sample_account, db):
+def test_import_bca_statement_changes_current_ledger_balance(client, sample_account):
     response = client.post(
-        "/api/v1/import/",
+        "/api/v1/import",
         data={
             "account_id": str(sample_account["id"]),
             "bank": "BCA",
@@ -89,22 +82,11 @@ def test_import_bca_statement_creates_balance_snapshot(client, sample_account, d
     data = response.json()
     assert data["imported"] > 0
 
-    latest_balance = (
-        db.query(Account)
-        .filter(Account.id == sample_account["id"])
-        .first()
+    latest_balance = client.get(
+        f"/api/v1/accounts/{sample_account['id']}/balance"
     )
-    assert latest_balance is not None
-
-    from app.models.models import Balance
-    balance_rows = (
-        db.query(Balance)
-        .filter(Balance.account_id == sample_account["id"])
-        .order_by(Balance.recorded_at.desc())
-        .all()
-    )
-    assert len(balance_rows) >= 2
-    assert str(balance_rows[0].amount) == "4750000.00"
+    assert latest_balance.status_code == 200
+    assert latest_balance.json()["balance"] == "4750000.00"
 
 
 def test_import_bca_statement_idempotent(client, sample_account, db):
@@ -113,7 +95,7 @@ def test_import_bca_statement_idempotent(client, sample_account, db):
     
     # ── Act — First import ────────────────────
     response1 = client.post(
-        "/api/v1/import/",
+        "/api/v1/import",
         data={
             "account_id": str(sample_account["id"]),
             "bank": "BCA",
@@ -133,7 +115,7 @@ def test_import_bca_statement_idempotent(client, sample_account, db):
 
     # ── Act — Re-import same file ───────────
     response2 = client.post(
-        "/api/v1/import/",
+        "/api/v1/import",
         data={
             "account_id": str(sample_account["id"]),
             "bank": "BCA",
@@ -181,7 +163,7 @@ def test_import_rejects_cross_user_account(client, db):
     db.refresh(other_account)
 
     response = client.post(
-        "/api/v1/import/",
+        "/api/v1/import",
         data={
             "account_id": str(other_account.id),
             "bank": "BCA",
@@ -197,7 +179,7 @@ def test_import_rejects_cross_user_account(client, db):
 
 def test_import_rejects_unsupported_or_unreadable_input(client, sample_account):
     response = client.post(
-        "/api/v1/import/",
+        "/api/v1/import",
         data={
             "account_id": str(sample_account["id"]),
             "bank": "BCA",
@@ -207,14 +189,14 @@ def test_import_rejects_unsupported_or_unreadable_input(client, sample_account):
         },
     )
 
-    assert response.status_code == 400
-    assert "Unable to parse statement" in response.json()["error"]
+    assert response.status_code == 422
+    assert "application/pdf" in response.json()["error"]
 
 
 def test_import_result_includes_error_details(client, sample_account):
     """Test that ImportResult response includes error_details array."""
     response = client.post(
-        "/api/v1/import/",
+        "/api/v1/import",
         data={
             "account_id": str(sample_account["id"]),
             "bank": "BCA",

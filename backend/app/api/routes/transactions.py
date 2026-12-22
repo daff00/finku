@@ -1,59 +1,24 @@
-import calendar
-import hashlib
 from datetime import date
-from decimal import Decimal
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Header, Query, Request, Response
 
 from app.core.dependencies import CurrentUser, DbSession
+from app.core.errors import ValidationError
 from app.core.rate_limit import transactions_limit
-from app.services.balances import compute_current_balance
-from app.models.models import (
-    Account,
-    CategoryEnum,
-    Transaction,
-    TransactionTypeEnum,
-    TransferDirectionEnum,
-    TransferPair,
+from app.core.time import month_range, parse_month
+from app.models.models import CategoryEnum, TransactionTypeEnum
+from app.schemas.schemas import TransactionCreate, TransactionOut, TransactionUpdate, TransferCreate
+from app.services.transactions import (
+    create_transaction as create_transaction_service,
+    delete_transaction as delete_transaction_service,
+    get_transaction,
+    list_transactions,
+    update_transaction as update_transaction_service,
 )
-from app.schemas.schemas import (
-    TransactionCreate,
-    TransactionOut,
-    TransactionUpdate,
-    TransferCreate,
-)
+from app.services.transfers import create_transfer as create_transfer_service
 
 router = APIRouter(prefix="/transactions", tags=["transactions"])
 
-
-# ── Helpers ────────────────────────────────────────────────────────────────────
-def make_ref_id(account_id: int, txn_date: date, amount, note: str) -> str:
-    raw = f"{account_id}:{txn_date}:{amount}:{note}"
-    return hashlib.sha256(raw.encode()).hexdigest()
-
-
-def make_transfer_ref_id(
-    from_account_id: int,
-    to_account_id: int,
-    txn_date: date,
-    amount,
-    fee: str | None = None,
-    note: str | None = None,
-) -> str:
-    """Deterministic hash for a logical transfer.
-
-    The transfer is identified by the source account, destination account, date,
-    amount, fee, and note. Both transfer legs share the same logical reference so
-    a retry of the same request is rejected instead of creating a second pair.
-    """
-    raw = (
-        f"{from_account_id}:{to_account_id}:{txn_date}:{amount}:"
-        f"{fee or 0}:{note or ''}"
-    )
-    return hashlib.sha256(raw.encode()).hexdigest()
-
-
-# ── Routes ────────────────────────────────────────────────────────────────────
 
 @router.post("/transfer", response_model=list[TransactionOut], status_code=201)
 @transactions_limit
@@ -63,215 +28,63 @@ def create_transfer(
     payload: TransferCreate,
     current_user: CurrentUser,
     db: DbSession,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    from_account = db.query(Account).filter(
-        Account.id == payload.from_account_id,
-        Account.user_id == current_user.id,
-    ).first()
-    if not from_account:
-        raise HTTPException(status_code=404, detail="Source account not found")
-
-    to_account = db.query(Account).filter(
-        Account.id == payload.to_account_id,
-        Account.user_id == current_user.id,
-    ).first()
-    if not to_account:
-        raise HTTPException(status_code=404, detail="Destination account not found")
-
-    if payload.from_account_id == payload.to_account_id:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot transfer to the same account"
-        )
-
-    source_currency = payload.from_currency or from_account.currency
-    destination_currency = payload.to_currency or to_account.currency
-
-    if source_currency != from_account.currency:
-        raise HTTPException(
-            status_code=400,
-            detail="Transfer source currency must match the source account currency",
-        )
-    if destination_currency != to_account.currency:
-        raise HTTPException(
-            status_code=400,
-            detail="Transfer destination currency must match the destination account currency",
-        )
-
-    source_amount = payload.from_amount or payload.amount
-    destination_amount = payload.to_amount or payload.amount
-
-    if from_account.currency == to_account.currency and source_amount != destination_amount:
-        raise HTTPException(
-            status_code=400,
-            detail="Same-currency transfers require matching source and destination amounts",
-        )
-
-    available_balance = compute_current_balance(db, current_user.id, payload.from_account_id)
-    total_outflow = source_amount + (payload.fee or Decimal("0"))
-    if total_outflow > available_balance:
-        raise HTTPException(
-            status_code=400,
-            detail="Insufficient funds in source account",
-        )
-
-    try:
-        legacy_from_ref_id = make_ref_id(
-            payload.from_account_id, payload.date, source_amount, "OUT",
-        )
-        legacy_to_ref_id = make_ref_id(
-            payload.to_account_id, payload.date, destination_amount, "IN",
-        )
-        from_ref_id = make_transfer_ref_id(
-            payload.from_account_id,
-            payload.to_account_id,
-            payload.date,
-            source_amount,
-            fee=payload.fee,
-            note=payload.note or f"Transfer to {to_account.name}",
-        )
-        to_ref_id = make_transfer_ref_id(
-            payload.to_account_id,
-            payload.from_account_id,
-            payload.date,
-            destination_amount,
-            fee=payload.fee,
-            note=payload.note or f"Transfer from {from_account.name}",
-        )
-
-        existing_from_tx = db.query(Transaction).filter(
-            Transaction.ref_id.in_([from_ref_id, legacy_from_ref_id]),
-            Transaction.user_id == current_user.id,
-        ).first()
-        if existing_from_tx:
-            raise HTTPException(
-                status_code=409,
-                detail="Duplicate transfer — this transfer already exists"
-            )
-
-        if payload.fee and payload.fee > 0:
-            fee_ref_id = make_ref_id(
-                payload.from_account_id, payload.date, payload.fee, "FEE",
-            )
-            existing_fee_tx = db.query(Transaction).filter(
-                Transaction.ref_id == fee_ref_id,
-                Transaction.user_id == current_user.id,
-            ).first()
-            if existing_fee_tx:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Duplicate transfer — this transfer already exists"
-                )
-
-        from_tx = Transaction(
-            user_id=current_user.id,
-            account_id=payload.from_account_id,
-            date=payload.date,
-            amount=source_amount,
-            type=TransactionTypeEnum.TRANSFER,
-            direction=TransferDirectionEnum.OUT,
-            category=CategoryEnum.TRANSFER,
-            note=payload.note or f"Transfer to {to_account.name}",
-            ref_id=from_ref_id,
-            currency=source_currency,
-        )
-        to_tx = Transaction(
-            user_id=current_user.id,
-            account_id=payload.to_account_id,
-            date=payload.date,
-            amount=destination_amount,
-            type=TransactionTypeEnum.TRANSFER,
-            direction=TransferDirectionEnum.IN,
-            category=CategoryEnum.TRANSFER,
-            note=payload.note or f"Transfer from {from_account.name}",
-            ref_id=to_ref_id,
-            currency=destination_currency,
-        )
-
-        db.add_all([from_tx, to_tx])
-        db.flush()
-
-        pair = TransferPair(
-            from_transaction_id=from_tx.id,
-            to_transaction_id=to_tx.id,
-        )
-        db.add(pair)
-        db.flush()
-
-        if payload.fee and payload.fee > 0:
-            fee_tx = Transaction(
-                user_id=current_user.id,
-                account_id=payload.from_account_id,
-                date=payload.date,
-                amount=payload.fee,
-                type=TransactionTypeEnum.EXPENSE,
-                category=CategoryEnum.BILLS,
-                note="BI-FAST transfer fee",
-                ref_id=make_ref_id(
-                    payload.from_account_id, payload.date, payload.fee, "FEE",
-                ),
-            )
-            db.add(fee_tx)
-            db.flush()
-            pair.fee_transaction_id = fee_tx.id
-
-        db.commit()
-        db.refresh(from_tx)
-        db.refresh(to_tx)
-        return [from_tx, to_tx]
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(
-            status_code=500,
-            detail=f"Transfer creation failed: {str(e)}"
-        ) from e
+    rows = create_transfer_service(
+        db,
+        current_user.id,
+        from_account_id=payload.from_account_id,
+        to_account_id=payload.to_account_id,
+        transfer_date=payload.date,
+        amount=payload.amount,
+        from_amount=payload.from_amount,
+        to_amount=payload.to_amount,
+        fee=payload.fee,
+        note=payload.note,
+        idempotency_key=idempotency_key,
+    )
+    db.commit()
+    for row in rows:
+        db.refresh(row)
+    return rows
 
 
-@router.get("/", response_model=list[TransactionOut])
+@router.get("", response_model=list[TransactionOut])
 @transactions_limit
-def list_transactions(
+def get_transactions(
     request: Request,
     response: Response,
     current_user: CurrentUser,
     db: DbSession,
-    account_id: int | None = Query(None),
-    type: TransactionTypeEnum | None = Query(None),
-    category: CategoryEnum | None = Query(None),
-    month: str | None = Query(None, description="Format: YYYY-MM"),
-    limit: int = Query(50, le=200),
-    offset: int = Query(0),
+    account_id: int | None = None,
+    type: TransactionTypeEnum | None = None,
+    category: CategoryEnum | None = None,
+    month: str | None = None,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
 ):
-    q = db.query(Transaction).filter(
-        Transaction.user_id == current_user.id
-    )
-
-    if account_id:
-        q = q.filter(Transaction.account_id == account_id)
-    if type:
-        q = q.filter(Transaction.type == type)
-    if category:
-        q = q.filter(Transaction.category == category)
-    if month:
-        year, mon = map(int, month.split("-"))
-        start = date(year, mon, 1)
-        end = date(year, mon, calendar.monthrange(year, mon)[1])
-        q = q.filter(
-            Transaction.date >= start,
-            Transaction.date <= end,
-        )
-
-    return (
-        q.order_by(Transaction.date.desc())
-        .offset(offset)
-        .limit(limit)
-        .all()
+    start_date: date | None = None
+    end_date: date | None = None
+    if month is not None:
+        try:
+            year, month_number = parse_month(month)
+        except ValueError as exc:
+            raise ValidationError("Month must use YYYY-MM") from exc
+        start_date, end_date = month_range(year, month_number)
+    return list_transactions(
+        db,
+        current_user.id,
+        account_id=account_id,
+        transaction_type=type,
+        category=category,
+        start_date=start_date,
+        end_date=end_date,
+        limit=limit,
+        offset=offset,
     )
 
 
-@router.post("/", response_model=TransactionOut, status_code=201)
+@router.post("", response_model=TransactionOut, status_code=201)
 @transactions_limit
 def create_transaction(
     request: Request,
@@ -279,74 +92,35 @@ def create_transaction(
     payload: TransactionCreate,
     current_user: CurrentUser,
     db: DbSession,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    account = db.query(Account).filter(
-        Account.id == payload.account_id,
-        Account.user_id == current_user.id,
-    ).first()
-    if not account:
-        raise HTTPException(status_code=404, detail="Account not found")
-
-    submitted_currency = payload.currency
-    if submitted_currency and submitted_currency != account.currency:
-        raise HTTPException(
-            status_code=400,
-            detail="Transaction currency must match the account currency",
-        )
-
-    if payload.type == TransactionTypeEnum.EXPENSE:
-        available_balance = compute_current_balance(db, current_user.id, payload.account_id)
-        if payload.amount > available_balance:
-            raise HTTPException(
-                status_code=400,
-                detail="Insufficient funds in source account",
-            )
-
-    payload_data = payload.model_dump()
-    payload_data["currency"] = submitted_currency or account.currency
-
-    ref_id = make_ref_id(
-        payload.account_id, payload.date, payload.amount, payload.note,
+    transaction = create_transaction_service(
+        db,
+        current_user.id,
+        account_id=payload.account_id,
+        transaction_date=payload.date,
+        amount=payload.amount,
+        transaction_type=payload.type,
+        category=payload.category,
+        note=payload.note,
+        currency=payload.currency,
+        idempotency_key=idempotency_key,
     )
-
-    existing = db.query(Transaction).filter(
-        Transaction.ref_id == ref_id,
-        Transaction.user_id == current_user.id,
-    ).first()
-    if existing:
-        raise HTTPException(
-            status_code=409,
-            detail="Duplicate transaction — this entry already exists"
-        )
-
-    tx = Transaction(
-        user_id=current_user.id,
-        ref_id=ref_id,
-        **payload_data,
-    )
-    db.add(tx)
     db.commit()
-    db.refresh(tx)
-
-    return tx
+    db.refresh(transaction)
+    return transaction
 
 
 @router.get("/{transaction_id}", response_model=TransactionOut)
 @transactions_limit
-def get_transaction(
+def get_transaction_route(
     transaction_id: int,
     request: Request,
     response: Response,
     current_user: CurrentUser,
     db: DbSession,
 ):
-    tx = db.query(Transaction).filter(
-        Transaction.id == transaction_id,
-        Transaction.user_id == current_user.id,
-    ).first()
-    if not tx:
-        raise HTTPException(status_code=404, detail="Transaction not found")
-    return tx
+    return get_transaction(db, current_user.id, transaction_id)
 
 
 @router.patch("/{transaction_id}", response_model=TransactionOut)
@@ -359,49 +133,15 @@ def update_transaction(
     current_user: CurrentUser,
     db: DbSession,
 ):
-    tx = db.query(Transaction).filter(
-        Transaction.id == transaction_id,
-        Transaction.user_id == current_user.id,
-    ).first()
-    if not tx:
-        raise HTTPException(status_code=404, detail="Transaction not found")
-
-    if tx.type == TransactionTypeEnum.TRANSFER:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot edit transfer transactions directly"
-        )
-
-    update_data = payload.model_dump(exclude_none=True)
-
-    # Determine what the resulting type/amount/account will be after this update,
-    # so we can validate sufficient funds BEFORE committing anything.
-    new_type = update_data.get("type", tx.type)
-    new_amount = update_data.get("amount", tx.amount)
-    new_account_id = tx.account_id  # account_id is not editable per TransactionUpdate schema
-
-    if new_type == TransactionTypeEnum.EXPENSE:
-        # Compute current balance, then add back this transaction's OLD effect
-        # (since it's still counted in the live total until we commit the change),
-        # giving us the true balance available for the NEW amount.
-        current_balance = compute_current_balance(db, current_user.id, new_account_id)
-        if tx.type == TransactionTypeEnum.EXPENSE:
-            current_balance += tx.amount
-        elif tx.type == TransactionTypeEnum.INCOME:
-            current_balance -= tx.amount
-
-        if new_amount > current_balance:
-            raise HTTPException(
-                status_code=400,
-                detail="Insufficient funds in account",
-            )
-
-    for field, value in update_data.items():
-        setattr(tx, field, value)
-
+    transaction = update_transaction_service(
+        db,
+        current_user.id,
+        transaction_id,
+        payload.model_dump(exclude_unset=True, exclude_none=True),
+    )
     db.commit()
-    db.refresh(tx)
-    return tx
+    db.refresh(transaction)
+    return transaction
 
 
 @router.delete("/{transaction_id}", status_code=204)
@@ -413,57 +153,6 @@ def delete_transaction(
     current_user: CurrentUser,
     db: DbSession,
 ):
-    tx = db.query(Transaction).filter(
-        Transaction.id == transaction_id,
-        Transaction.user_id == current_user.id,
-    ).first()
-
-    response.status_code = 204
-    if not tx:
-        return response
-
-    fee_pair = db.query(TransferPair).filter(
-        TransferPair.fee_transaction_id == tx.id,
-    ).first()
-    if fee_pair:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot delete a transfer fee directly. Delete the transfer instead.",
-        )
-
-    if tx.type == TransactionTypeEnum.TRANSFER:
-        pair = db.query(TransferPair).filter(
-            (TransferPair.from_transaction_id == tx.id) |
-            (TransferPair.to_transaction_id == tx.id)
-        ).first()
-
-        if pair:
-            other_id = (
-                pair.to_transaction_id
-                if pair.from_transaction_id == tx.id
-                else pair.from_transaction_id
-            )
-            other_tx = db.query(Transaction).filter(
-                Transaction.id == other_id,
-                Transaction.user_id == current_user.id,
-            ).first()
-
-            # Delete the linked fee transaction, if any — no more date/note
-            # guessing, the pair links to it directly now.
-            if pair.fee_transaction_id:
-                fee_tx = db.query(Transaction).filter(
-                    Transaction.id == pair.fee_transaction_id,
-                    Transaction.user_id == current_user.id,
-                ).first()
-                if fee_tx:
-                    db.delete(fee_tx)
-
-            db.delete(pair)
-            db.flush()
-            if other_tx:
-                db.delete(other_tx)
-            db.flush()
-
-    db.delete(tx)
+    delete_transaction_service(db, current_user.id, transaction_id)
     db.commit()
-    return response
+    return Response(status_code=204)

@@ -1,81 +1,83 @@
-from datetime import datetime, timezone
+from datetime import timedelta
+from decimal import Decimal
 
 import pytest
 
-pytest.skip(
-    "Step 2 schema-only: old exchange-rate route imports target schema fields",
-    allow_module_level=True,
+from app.core.time import utc_now
+from app.services.exchange_rate import (
+    CACHE_TTL,
+    ExchangeRate,
+    ExchangeRateUnavailableError,
+    _cache,
+    clear_cache,
 )
-
-from fastapi import HTTPException
-
-from app.api.routes import exchange_rate
 
 
 @pytest.fixture(autouse=True)
-def clear_exchange_rate_cache():
-    exchange_rate._cache.update(
-        {
-            "rate": None,
-            "fetched_at": None,
-            "from_currency": "USD",
-            "to_currency": "IDR",
-        }
-    )
+def clear_rate_cache():
+    clear_cache()
     yield
-    exchange_rate._cache.update(
-        {
-            "rate": None,
-            "fetched_at": None,
-            "from_currency": "USD",
-            "to_currency": "IDR",
-        }
-    )
+    clear_cache()
 
 
-def test_fresh_exchange_rate_is_not_stale(client, monkeypatch):
-    async def fetch_rate(from_currency: str, to_currency: str) -> float:
-        return 15750.0
+def test_fresh_exchange_rate_is_decimal_string_and_not_stale(
+    client, monkeypatch
+):
+    async def fetch_rate(_from_currency, _to_currency):
+        return Decimal("15750")
 
-    monkeypatch.setattr(exchange_rate, "_fetch_exchange_rate", fetch_rate)
-
+    monkeypatch.setattr("app.services.exchange_rate._fetch_exchange_rate", fetch_rate)
     response = client.get("/api/v1/exchange-rate/USD")
 
     assert response.status_code == 200
-    assert response.json()["rate"] == 15750.0
+    assert response.json()["from"] == "USD"
+    assert response.json()["to"] == "IDR"
+    assert response.json()["rate"] == "15750"
     assert response.json()["is_stale"] is False
 
 
-def test_provider_failure_returns_matching_cached_rate_as_stale(client, monkeypatch):
-    cached_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    exchange_rate._cache.update(
-        {
-            "rate": 15000.0,
-            "fetched_at": cached_at,
-            "from_currency": "USD",
-            "to_currency": "IDR",
-        }
+def test_provider_failure_returns_matching_cached_rate_as_stale(
+    client, monkeypatch
+):
+    _cache[("USD", "IDR")] = ExchangeRate(
+        "USD",
+        "IDR",
+        Decimal("15000"),
+        utc_now() - CACHE_TTL - timedelta(minutes=1),
+        True,
+        False,
     )
 
-    async def fail_fetch(from_currency: str, to_currency: str) -> float:
-        raise HTTPException(status_code=503, detail="provider unavailable")
+    async def fail_fetch(_from_currency, _to_currency):
+        raise ExchangeRateUnavailableError("Provider unavailable")
 
-    monkeypatch.setattr(exchange_rate, "_fetch_exchange_rate", fail_fetch)
-
-    response = client.get("/api/v1/exchange-rate/USD?force_refresh=true")
+    monkeypatch.setattr("app.services.exchange_rate._fetch_exchange_rate", fail_fetch)
+    response = client.get(
+        "/api/v1/exchange-rate/USD",
+        params={"force_refresh": "true"},
+    )
 
     assert response.status_code == 200
-    assert response.json()["rate"] == 15000.0
+    assert response.json()["rate"] == "15000"
     assert response.json()["is_stale"] is True
 
 
-def test_provider_failure_without_cache_returns_service_unavailable(client, monkeypatch):
-    async def fail_fetch(from_currency: str, to_currency: str) -> float:
-        raise HTTPException(status_code=503, detail="provider unavailable")
+def test_provider_failure_without_cache_returns_service_unavailable(
+    client, monkeypatch
+):
+    async def fail_fetch(_from_currency, _to_currency):
+        raise ExchangeRateUnavailableError("Provider unavailable")
 
-    monkeypatch.setattr(exchange_rate, "_fetch_exchange_rate", fail_fetch)
-
-    response = client.get("/api/v1/exchange-rate/USD?force_refresh=true")
+    monkeypatch.setattr("app.services.exchange_rate._fetch_exchange_rate", fail_fetch)
+    response = client.get(
+        "/api/v1/exchange-rate/USD",
+        params={"force_refresh": "true"},
+    )
 
     assert response.status_code == 503
-    assert "no cached rate exists" in response.json()["error"]
+    assert response.json()["code"] == "EXCHANGE_RATE_UNAVAILABLE"
+
+
+def test_exchange_rate_clear_cache_requires_admin(client):
+    response = client.post("/api/v1/exchange-rate/clear-cache")
+    assert response.status_code == 403

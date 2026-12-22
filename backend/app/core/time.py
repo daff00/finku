@@ -13,6 +13,11 @@ def today_in_jakarta() -> date:
     return datetime.now(WIB).date()
 
 
+def jakarta_day_start_utc(day: date | None = None) -> datetime:
+    jakarta_day = day or today_in_jakarta()
+    return datetime.combine(jakarta_day, datetime.min.time(), tzinfo=WIB).astimezone(UTC)
+
+
 def month_range(year: int, month: int) -> tuple[date, date]:
     if month < 1 or month > 12:
         raise ValueError("Month must be between 1 and 12")

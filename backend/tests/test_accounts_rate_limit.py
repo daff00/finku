@@ -1,12 +1,6 @@
-import pytest
-
-pytest.skip(
-    "Step 2 schema-only: account rate-limit tests use old routes",
-    allow_module_level=True,
-)
-
-from app.core.auth_utils import create_access_token, hash_password
 from app.core.config import settings
+from app.core.passwords import hash_password
+from app.core.security import create_access_token
 from app.models.models import User
 
 
@@ -53,10 +47,11 @@ def test_accounts_rate_limit_is_scoped_per_user(client, db):
     db.commit()
     db.refresh(second_user)
 
-    second_token = create_access_token({"sub": second_user.username})
-    response = client.get(
-        "/api/v1/accounts",
-        headers={"Authorization": f"Bearer {second_token}"},
+    second_token = create_access_token(
+        {"sub": second_user.username},
+        token_version=second_user.token_version,
     )
+    client.cookies.set(settings.AUTH_COOKIE_NAME, second_token)
+    response = client.get("/api/v1/accounts")
 
     assert response.status_code == 200

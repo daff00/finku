@@ -1,10 +1,10 @@
 # Backend Rewrite Design
 
-Status: Stage 1 design only. No application code has been changed.
+Status: Approved implementation baseline. Backend domain services are implemented;
+thin routers and security tasks remain pending review.
 
-This document evaluates the proposed backend rewrite. It is a decision record,
-not an implementation authorization. Stage 2 starts only after explicit
-approval.
+This document records the accepted backend rewrite decisions and contract.
+Implementation proceeds in separate, review-gated OpenSpec changes.
 
 ## 1. Characterization and evidence
 
@@ -567,12 +567,13 @@ For defense in depth, unsafe methods validate the `Origin` header against
 every allowed origin in configuration and reject missing or mismatched origins.
 The API does not use GET for mutations.
 
-The login endpoint is a CSRF-sensitive cookie-setting endpoint. It must validate
-the Origin against the configured allowed-origin list and remain rate limited. The
-login limit is keyed by real client IP and username, with nginx forwarding the
-real client IP through a trusted proxy configuration. A shared proxy IP must
-not become the only limit. The login failure limit is independent of the
-account/session cookie.
+The login endpoint is a CSRF-sensitive cookie-setting endpoint. It validates
+the Origin against the configured allowed-origin list and remains rate limited.
+`LOGIN_RATE_LIMIT` defaults to `10/minute` and can be set in `backend/.env`.
+The limit is keyed by the client IP and normalized username, independently of
+the account/session cookie. In the Compose deployment, nginx overwrites
+`X-Forwarded-For` with the connecting client's address; the backend is not
+published outside the Compose network.
 
 The cookie's HttpOnly flag prevents JavaScript from reading the token, but it
 does not prevent same-origin XSS from issuing requests. CSP and the existing
@@ -627,6 +628,15 @@ not reused as the production triage result.
 
 The verifier refuses `finku.db` and `/data` paths. The migration never touches
 real data or a production volume during development.
+
+For a verified backup, `scripts/migrate-copy.ps1 -BackupPath <backup-file>
+-UsdRate <rate>` copies the backup to a uniquely named temporary database,
+runs `uv run alembic upgrade head` against only that copy, and invokes
+`backend/scripts/verify_ledger_migration.py` with the original backup and
+migrated copy. The verifier prints the per-account native/IDR reconciliation
+table. The script refuses a source named `finku.db` and any source or copy
+under a `data` directory. It must not be run against real data during
+development.
 
 ### 12.2 Preflight checks
 
@@ -756,9 +766,9 @@ databases and checks:
 The verifier prints a per-account before/after table, including native and IDR
 values for USD accounts, and exits 1 on any independent mismatch.
 
-The current verifier has been exercised against temporary databases for both
-matching and mismatching paths. Stage 2 updates it to perform these independent
-checks and to print native and IDR values for USD accounts.
+The verifier has been exercised against temporary databases for both matching
+and mismatching paths. It performs these independent checks and prints native
+and IDR values for USD accounts.
 
 ### 12.5 Per-account reconciliation
 

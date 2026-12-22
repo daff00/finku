@@ -1,18 +1,30 @@
-import pytest
+from datetime import date
 
-pytest.skip(
-    "Step 2 schema-only: old transaction routes and TransferPair model are replaced in step 3",
-    allow_module_level=True,
-)
+from app.models.models import Transaction
+from app.core.time import today_in_jakarta
 
-from app.models.models import Transaction, TransferPair
+
+def _fund_account(client, account_id, amount):
+    response = client.post(
+        "/api/v1/transactions",
+        json={
+            "account_id": account_id,
+            "date": today_in_jakarta().isoformat(),
+            "amount": str(amount),
+            "type": "INCOME",
+            "category": "OTHER",
+            "note": "Test funding",
+        },
+    )
+    assert response.status_code == 201
+    return response
 
 
 def test_create_transaction(client, sample_account):
     # ── Arrange ───────────────────────────────
     payload = {
         "account_id": sample_account["id"],
-        "date": "2026-07-25",
+        "date": date.today().isoformat(),
         "amount": "12500000",
         "type": "INCOME",
         "category": "SALARY",
@@ -29,15 +41,14 @@ def test_create_transaction(client, sample_account):
     assert data["type"] == "INCOME"
     assert data["category"] == "SALARY"
     assert data["account_id"] == sample_account["id"]
-    assert data["ref_id"] is not None
-    assert data["direction"] is None
+    assert data["transfer_group_id"] is None
 
 
 def test_create_transaction_account_not_found(client):
     # ── Arrange ───────────────────────────────
     payload = {
         "account_id": 999,
-        "date": "2026-07-25",
+        "date": date.today().isoformat(),
         "amount": "12500000",
         "type": "INCOME",
         "category": "SALARY",
@@ -65,7 +76,7 @@ def test_create_transaction_uses_account_currency(client):
 
     payload = {
         "account_id": account_id,
-        "date": "2026-07-25",
+        "date": date.today().isoformat(),
         "amount": "20.00",
         "type": "INCOME",
         "category": "SALARY",
@@ -102,75 +113,54 @@ def test_create_transaction_rejects_currency_mismatch(client):
     }
 
     response = client.post("/api/v1/transactions", json=payload)
-    assert response.status_code == 400
+    assert response.status_code == 422
     assert "currency" in response.json()["error"].lower()
 
 
-def test_create_duplicate_transaction(client, sample_account, sample_transaction):
-    from datetime import datetime
-    now = datetime.now()
-
-    # print to see what sample_transaction returned
-    print(f"\nsample_transaction: {sample_transaction}")
-
+def test_identical_transactions_without_key_are_distinct(client, sample_account):
     payload = {
         "account_id": sample_account["id"],
-        "date": f"{now.year}-{now.month:02d}-25",
+        "date": date.today().isoformat(),
         "amount": "12500000",
         "type": "INCOME",
         "category": "SALARY",
-        "note": "Gaji bulan Juli",
+        "note": "Two legitimate deposits",
     }
 
-    print(f"duplicate payload: {payload}")
-
-    response = client.post("/api/v1/transactions", json=payload)
-    print(f"response: {response.json()}")
-    assert response.status_code == 409
-
-    # ── Act ───────────────────────────────────
-    response = client.post("/api/v1/transactions", json=payload)
-
-    # ── Assert ────────────────────────────────
-    assert response.status_code == 409
-    assert "Duplicate" in response.json()["error"]
+    first = client.post("/api/v1/transactions", json=payload)
+    second = client.post("/api/v1/transactions", json=payload)
+    assert first.status_code == second.status_code == 201
+    assert first.json()["id"] != second.json()["id"]
 
 
-def test_create_duplicate_transaction_retry(client, sample_account):
-    """Test idempotency: retry same transaction request twice, expect 409 both times."""
-    from datetime import datetime
-    now = datetime.now()
-
-    # ── Arrange ───────────────────────────────
+def test_create_transaction_idempotency_key_replays_original(client, sample_account):
     payload = {
         "account_id": sample_account["id"],
-        "date": f"{now.year}-{now.month:02d}-20",
+        "date": date.today().isoformat(),
         "amount": "5000000",
         "type": "INCOME",
         "category": "SALARY",
         "note": "Retry test transaction",
     }
 
-    # ── Act — First request ───────────────────
-    response1 = client.post("/api/v1/transactions", json=payload)
-
-    # ── Assert — First request succeeds ──────
-    assert response1.status_code == 201
-    tx1_data = response1.json()
-    assert tx1_data["ref_id"] is not None
-
-    # ── Act — Retry request ──────────────────
-    response2 = client.post("/api/v1/transactions", json=payload)
-
-    # ── Assert — Retry returns 409 ──────────
-    assert response2.status_code == 409
-    assert "Duplicate" in response2.json()["error"]
-
-    # ── Act — Second retry ───────────────────
-    response3 = client.post("/api/v1/transactions", json=payload)
-
-    # ── Assert — Second retry also 409 ──────
-    assert response3.status_code == 409
+    first = client.post(
+        "/api/v1/transactions",
+        json=payload,
+        headers={"Idempotency-Key": "transaction-replay"},
+    )
+    second = client.post(
+        "/api/v1/transactions",
+        json=payload,
+        headers={"Idempotency-Key": "transaction-replay"},
+    )
+    assert first.status_code == second.status_code == 201
+    assert first.json()["id"] == second.json()["id"]
+    mismatch = client.post(
+        "/api/v1/transactions",
+        json={**payload, "amount": "4000000"},
+        headers={"Idempotency-Key": "transaction-replay"},
+    )
+    assert mismatch.status_code == 422
 
 
 def test_list_transactions(client, sample_transaction):
@@ -282,8 +272,8 @@ def test_update_transfer_transaction_blocked(client, sample_transfer):
     )
 
     # ── Assert ────────────────────────────────
-    assert response.status_code == 400
-    assert "Cannot edit transfer" in response.json()["error"]
+    assert response.status_code == 409
+    assert "Transfer rows cannot be edited" in response.json()["error"]
 
 
 def test_delete_transaction(client, sample_transaction):
@@ -339,13 +329,7 @@ def test_delete_transaction_not_found(client):
 
 
 def test_create_transfer(client, sample_account, sample_jago_account):
-    client.post(
-        "/api/v1/balances",
-        json={
-            "account_id": sample_account["id"],
-            "amount": "20000000",
-        },
-    )
+    _fund_account(client, sample_account["id"], "20000000")
     # ── Arrange ───────────────────────────────
     payload = {
         "from_account_id": sample_account["id"],
@@ -368,18 +352,15 @@ def test_create_transfer(client, sample_account, sample_jago_account):
 
     assert from_tx["account_id"] == sample_account["id"]
     assert from_tx["type"] == "TRANSFER"
-    assert from_tx["direction"] == "OUT"
+    assert from_tx["amount"] == "-5000000.00"
     assert to_tx["account_id"] == sample_jago_account["id"]
     assert to_tx["type"] == "TRANSFER"
-    assert to_tx["direction"] == "IN"
-    assert from_tx["amount"] == to_tx["amount"]
+    assert to_tx["amount"] == "5000000.00"
+    assert from_tx["transfer_group_id"] == to_tx["transfer_group_id"]
 
 
 def test_create_transfer_rejects_insufficient_funds(client, sample_account, sample_jago_account):
-    client.post(
-        "/api/v1/balances",
-        json={"account_id": sample_account["id"], "amount": "1000"},
-    )
+    _fund_account(client, sample_account["id"], "1000")
 
     payload = {
         "from_account_id": sample_account["id"],
@@ -392,7 +373,7 @@ def test_create_transfer_rejects_insufficient_funds(client, sample_account, samp
     response = client.post("/api/v1/transactions/transfer", json=payload)
 
     assert response.status_code == 400
-    assert "insufficient" in response.json()["error"].lower()
+    assert "negative" in response.json()["error"].lower()
 
 
 def test_create_cross_currency_transfer(client):
@@ -406,13 +387,7 @@ def test_create_cross_currency_transfer(client):
             "currency": "USD",
         },
     ).json()
-    client.post(
-        "/api/v1/balances",
-        json={
-            "account_id": from_account["id"],
-            "amount": "50",
-        },
-    )
+    _fund_account(client, from_account["id"], "50")
     to_account = client.post(
         "/api/v1/accounts",
         json={
@@ -428,12 +403,8 @@ def test_create_cross_currency_transfer(client):
         "from_account_id": from_account["id"],
         "to_account_id": to_account["id"],
         "date": "2026-07-02",
-        "amount": "20",
-        "from_currency": "USD",
-        "to_currency": "IDR",
         "from_amount": "20",
         "to_amount": "320000",
-        "rate_applied": "16000",
         "note": "USD to IDR transfer",
     }
 
@@ -443,7 +414,7 @@ def test_create_cross_currency_transfer(client):
     data = response.json()
     assert data[0]["currency"] == "USD"
     assert data[1]["currency"] == "IDR"
-    assert data[0]["amount"] == "20.00"
+    assert data[0]["amount"] == "-20.00"
     assert data[1]["amount"] == "320000.00"
 
 
@@ -460,7 +431,7 @@ def test_create_transfer_same_account(client, sample_account):
     response = client.post("/api/v1/transactions/transfer", json=payload)
 
     # ── Assert ────────────────────────────────
-    assert response.status_code == 400
+    assert response.status_code == 422
     assert "same account" in response.json()["error"]
 
 
@@ -490,9 +461,11 @@ def test_transfer_to_zero_balance_updates_latest_balance(client, sample_account,
 
     assert response.status_code == 201
 
-    destination_balance = client.get(f"/api/v1/balances/{sample_jago_account['id']}/latest")
+    destination_balance = client.get(
+        f"/api/v1/accounts/{sample_jago_account['id']}/balance"
+    )
     assert destination_balance.status_code == 200
-    assert destination_balance.json()["amount"] == "125000.00"
+    assert destination_balance.json()["balance"] == "125000.00"
 
 
 def test_create_transfer_multiple_same_day_allowed_with_distinct_notes(client, sample_account, sample_jago_account):
@@ -547,7 +520,7 @@ def test_create_transfer_source_not_found(client, sample_jago_account):
 
     # ── Assert ────────────────────────────────
     assert response.status_code == 404
-    assert response.json()["error"] == "Source account not found"
+    assert response.json()["error"] == "Account not found"
 
 
 def test_delete_transfer_cascades(client, sample_transfer):
@@ -571,10 +544,7 @@ def test_delete_transfer_cascades(client, sample_transfer):
 def test_delete_fee_transaction_directly_is_rejected(
     client, sample_account, sample_jago_account, db
 ):
-    client.post(
-        "/api/v1/balances",
-        json={"account_id": sample_account["id"], "amount": "20000000"},
-    )
+    _fund_account(client, sample_account["id"], "20000000")
     transfer_response = client.post(
         "/api/v1/transactions/transfer",
         json={
@@ -589,38 +559,26 @@ def test_delete_fee_transaction_directly_is_rejected(
     assert transfer_response.status_code == 201
 
     fee_transaction = db.query(Transaction).filter(
-        Transaction.note == "BI-FAST transfer fee",
+        Transaction.note == "Transfer with protected fee fee",
     ).one()
-    transfer_pair = db.query(TransferPair).filter(
-        TransferPair.fee_transaction_id == fee_transaction.id,
-    ).one()
+    transfer_group_id = fee_transaction.transfer_group_id
 
     response = client.delete(
         f"/api/v1/transactions/{fee_transaction.id}",
     )
 
-    assert response.status_code == 400
-    assert response.json()["error"] == (
-        "Cannot delete a transfer fee directly. Delete the transfer instead."
-    )
+    assert response.status_code == 409
+    assert response.json()["error"] == "Delete the transfer group instead of its fee row"
     assert db.query(Transaction).filter(
         Transaction.id == fee_transaction.id,
     ).one()
-    assert db.query(TransferPair).filter(
-        TransferPair.id == transfer_pair.id,
-        TransferPair.fee_transaction_id == fee_transaction.id,
-    ).one()
+    assert db.query(Transaction).filter(
+        Transaction.transfer_group_id == transfer_group_id,
+    ).count() == 3
 
 
 def test_create_transfer_idempotent(client, sample_account, sample_jago_account):
-    """Test idempotency: retry same transfer twice, expect 409 on retry."""
-    client.post(
-        "/api/v1/balances",
-        json={
-            "account_id": sample_account["id"],
-            "amount": "25000000",
-        },
-    )
+    _fund_account(client, sample_account["id"], "25000000")
     # ── Arrange ───────────────────────────────
     payload = {
         "from_account_id": sample_account["id"],
@@ -631,7 +589,12 @@ def test_create_transfer_idempotent(client, sample_account, sample_jago_account)
     }
 
     # ── Act — First request ───────────────────
-    response1 = client.post("/api/v1/transactions/transfer", json=payload)
+    headers = {"Idempotency-Key": "transfer-replay"}
+    response1 = client.post(
+        "/api/v1/transactions/transfer",
+        json=payload,
+        headers=headers,
+    )
 
     # ── Assert — First request succeeds ──────
     assert response1.status_code == 201
@@ -640,27 +603,25 @@ def test_create_transfer_idempotent(client, sample_account, sample_jago_account)
     from_tx_id_1 = data1[0]["id"]
 
     # ── Act — Retry request ──────────────────
-    response2 = client.post("/api/v1/transactions/transfer", json=payload)
+    response2 = client.post(
+        "/api/v1/transactions/transfer",
+        json=payload,
+        headers=headers,
+    )
 
-    # ── Assert — Retry returns 409 ──────────
-    assert response2.status_code == 409
-    assert "Duplicate" in response2.json()["error"]
+    assert response2.status_code == 201
+    assert [row["id"] for row in response2.json()] == [
+        row["id"] for row in response1.json()
+    ]
 
     # ── Act — Verify no new transactions created ──
     response3 = client.get("/api/v1/transactions")
     assert response3.status_code == 200
-    assert len(response3.json()) == 2  # Only the original 2 transfers
+    assert len(response3.json()) == 3  # Funding income and the original transfer
 
 
 def test_create_transfer_with_fee_idempotent(client, sample_account, sample_jago_account):
-    """Test idempotency: transfer with fee included, retry twice."""
-    client.post(
-        "/api/v1/balances",
-        json={
-            "account_id": sample_account["id"],
-            "amount": "20000000",
-        },
-    )
+    _fund_account(client, sample_account["id"], "20000000")
     # ── Arrange ───────────────────────────────
     payload = {
         "from_account_id": sample_account["id"],
@@ -672,35 +633,41 @@ def test_create_transfer_with_fee_idempotent(client, sample_account, sample_jago
     }
 
     # ── Act — First request ───────────────────
-    response1 = client.post("/api/v1/transactions/transfer", json=payload)
+    headers = {"Idempotency-Key": "transfer-fee-replay"}
+    response1 = client.post(
+        "/api/v1/transactions/transfer",
+        json=payload,
+        headers=headers,
+    )
 
     # ── Assert — First request succeeds ──────
     assert response1.status_code == 201
     data1 = response1.json()
-    assert len(data1) == 2  # from_tx, to_tx (fee is separate)
+    assert len(data1) == 3
 
     # ── Act — Retry request ──────────────────
-    response2 = client.post("/api/v1/transactions/transfer", json=payload)
+    response2 = client.post(
+        "/api/v1/transactions/transfer",
+        json=payload,
+        headers=headers,
+    )
 
-    # ── Assert — Retry returns 409 ──────────
-    assert response2.status_code == 409
-    assert "Duplicate" in response2.json()["error"]
+    assert response2.status_code == 201
+    assert [row["id"] for row in response2.json()] == [
+        row["id"] for row in response1.json()
+    ]
 
     # ── Act — Verify only 3 transactions created (from, to, fee) ──
     response3 = client.get("/api/v1/transactions")
     assert response3.status_code == 200
-    assert len(response3.json()) == 3  # from_tx, to_tx, fee_tx
+    assert len(response3.json()) == 4  # Funding income and the original group
 
 
-def test_create_transfer_rollback_on_failure(client, sample_account, sample_jago_account, db):
+def test_create_transfer_rollback_on_failure(
+    client, sample_account, sample_jago_account, db, monkeypatch
+):
     """Test rollback: if database error occurs, no orphaned transactions remain."""
-    client.post(
-        "/api/v1/balances",
-        json={
-            "account_id": sample_account["id"],
-            "amount": "5000000",
-        },
-    )
+    _fund_account(client, sample_account["id"], "5000000")
     # ── Arrange ───────────────────────────────
     payload = {
         "from_account_id": sample_account["id"],
@@ -710,38 +677,17 @@ def test_create_transfer_rollback_on_failure(client, sample_account, sample_jago
         "note": "Rollback test transfer",
     }
 
-    # ── Act — Mock database failure by making transaction unique constraint fail
-    # Create a transaction with the same ref_id that would be created
-    import hashlib
-    from datetime import date
-    ref_id = hashlib.sha256(
-        f"{sample_account['id']}:{payload['date']}:{payload['amount']}:OUT".encode()
-    ).hexdigest()
+    from app.core.errors import ValidationError
 
-    # Add a conflicting transaction to cause a unique constraint violation
-    from app.models.models import Transaction, TransactionTypeEnum, CategoryEnum
-    conflict_tx = Transaction(
-        user_id=1,  # same user
-        account_id=sample_account["id"],
-        date=date.fromisoformat(payload["date"]),
-        amount=payload["amount"],
-        type=TransactionTypeEnum.TRANSFER,
-        category=CategoryEnum.TRANSFER,
-        note="Conflict",
-        ref_id=ref_id,
+    def fail_balance_check(_balance):
+        raise ValidationError("forced balance check failure")
+
+    before_count = db.query(Transaction).count()
+    monkeypatch.setattr(
+        "app.services.transfers.require_nonnegative_balance",
+        fail_balance_check,
     )
-    db.add(conflict_tx)
-    db.commit()
-
-    # ── Act — Try to create transfer that will conflict ──
     response = client.post("/api/v1/transactions/transfer", json=payload)
 
-    # ── Assert — Should return 409 due to duplicate ref_id ──
-    assert response.status_code == 409
-    assert "Duplicate" in response.json()["error"]
-
-    # ── Verify — Only 1 transaction exists (the conflicting one) ──
-    all_txs = db.query(Transaction).filter(
-        Transaction.account_id.in_([sample_account["id"], sample_jago_account["id"]])
-    ).all()
-    assert len(all_txs) == 1  # No orphaned transactions
+    assert response.status_code == 422
+    assert db.query(Transaction).count() == before_count

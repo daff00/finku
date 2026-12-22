@@ -3,10 +3,12 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from datetime import datetime, timezone
-from decimal import Decimal
 
-from app.core.auth_utils import create_access_token, hash_password
+from app.core.config import settings
 from app.core.database import Base, get_db
+from app.core.passwords import hash_password
+from app.core.security import create_access_token
+from app.core.time import today_in_jakarta
 from app.models.models import User
 
 # ── Test Database Setup ───────────────────────────────────────────────────────
@@ -70,13 +72,24 @@ def client(db):
             pass
 
     test_user = db.query(User).filter(User.username == "testuser").first()
-    token = create_access_token({"sub": test_user.username})
+    token = create_access_token(
+        {"sub": test_user.username},
+        token_version=test_user.token_version,
+    )
 
     # swap real DB → test DB
     app.dependency_overrides[get_db] = override_get_db
 
-    with TestClient(app) as test_client:
-        test_client.headers.update({"Authorization": f"Bearer {token}"})
+    with TestClient(
+        app,
+        headers={"Origin": settings.ALLOWED_ORIGINS[0]},
+    ) as test_client:
+        test_client.cookies.set(
+            settings.AUTH_COOKIE_NAME,
+            token,
+            domain="testserver.local",
+            path="/",
+        )
         yield test_client
 
     # clean up override after test
@@ -122,12 +135,11 @@ def sample_jago_account(client):
 
 @pytest.fixture
 def sample_transaction(client, sample_account):
-    now = datetime.now()
     response = client.post(
         "/api/v1/transactions",
         json={
             "account_id": sample_account["id"],
-            "date": f"{now.year}-{now.month:02d}-25",
+            "date": today_in_jakarta().isoformat(),
             "amount": "12500000",
             "type": "INCOME",
             "category": "SALARY",
@@ -139,21 +151,12 @@ def sample_transaction(client, sample_account):
 
 @pytest.fixture
 def sample_expense(client, sample_account):
-    now = datetime.now()
-    bal_res = client.get(f"/api/v1/balances/{sample_account['id']}/latest")
-    if bal_res.status_code == 200 and Decimal(bal_res.json()["amount"]) < Decimal("48000"):
-        client.post(
-            "/api/v1/balances",
-            json={
-                "account_id": sample_account["id"],
-                "amount": "1000000",
-            },
-        )
+    now = today_in_jakarta()
     response = client.post(
         "/api/v1/transactions",
         json={
             "account_id": sample_account["id"],
-            "date": f"{now.year}-{now.month:02d}-28",
+            "date": now.isoformat(),
             "amount": "48000",
             "type": "EXPENSE",
             "category": "FOOD",
@@ -164,13 +167,13 @@ def sample_expense(client, sample_account):
 
 
 @pytest.fixture
-def sample_balance(client, sample_account):
-    """Creates a balance snapshot and returns the response data."""
+def sample_reported_balance(client, sample_account):
+    """Reconciles an account to a bank-reported ledger balance."""
     response = client.post(
-        "/api/v1/balances",
+        f"/api/v1/accounts/{sample_account['id']}/balance-adjustments",
         json={
-            "account_id": sample_account["id"],
-            "amount": "32100000",
+            "reported_balance": "32100000",
+            "note": "Fixture adjustment",
         },
     )
     return response.json()
@@ -180,10 +183,14 @@ def sample_balance(client, sample_account):
 def sample_transfer(client, sample_account, sample_jago_account):
     """Creates a funded transfer between BCA and Jago."""
     client.post(
-        "/api/v1/balances",
+        "/api/v1/transactions",
         json={
             "account_id": sample_account["id"],
+            "date": today_in_jakarta().isoformat(),
             "amount": "10000000",
+            "type": "INCOME",
+            "category": "OTHER",
+            "note": "Transfer fixture funding",
         },
     )
     response = client.post(

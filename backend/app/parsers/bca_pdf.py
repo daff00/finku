@@ -20,6 +20,7 @@ from app.parsers.base_parser import (
     auto_categorize,
     safe_decimal,
 )
+from app.core.time import month_range
 
 # Indonesian month → number
 BULAN = {
@@ -41,6 +42,7 @@ class BcaPdfParser(BaseParser):
 
     def parse(self, file_bytes: bytes) -> list[ParsedTransaction]:
         year, month = self._extract_period(file_bytes)
+        self.statement_period = month_range(year, month)
         all_words = self._extract_all_words(file_bytes)
         rows = self._group_words_into_rows(all_words)
         transactions = self._parse_rows(rows, year, month)
@@ -186,10 +188,11 @@ class BcaPdfParser(BaseParser):
         current_date = None
         current_desc_lines = []
         current_mutasi = ""
+        current_running_balance = None
 
         def flush_current():
             """Save accumulated transaction."""
-            if not current_date or not current_mutasi:
+            if current_date is None or not current_mutasi:
                 return None
             amount, txn_type = self._parse_mutasi(current_mutasi)
             if amount == Decimal("0"):
@@ -204,6 +207,7 @@ class BcaPdfParser(BaseParser):
                 description=description,
                 note=description,
                 category=auto_categorize(description),
+                running_balance=current_running_balance,
             )
 
         for row in rows:
@@ -244,6 +248,8 @@ class BcaPdfParser(BaseParser):
 
                 current_desc_lines = [keterangan] if keterangan else []
                 current_mutasi = mutasi
+                saldo = row["saldo"].strip()
+                current_running_balance = safe_decimal(saldo) if saldo else None
 
             else:
                 # continuation line — add to current description
@@ -271,9 +277,9 @@ class BcaPdfParser(BaseParser):
         "1,000,000.00"  → (1000000.00, INCOME)
         """
         mutasi = mutasi.strip().upper()
-        is_debit = "DB" in mutasi
         amount_str = mutasi.replace("DB", "").strip()
         amount = safe_decimal(amount_str)
+        is_debit = "DB" in mutasi or amount < 0
         txn_type = (
             TransactionTypeEnum.EXPENSE
             if is_debit

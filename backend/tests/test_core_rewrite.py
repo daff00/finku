@@ -7,7 +7,6 @@ from fastapi import FastAPI
 from fastapi.responses import Response
 from fastapi.testclient import TestClient
 
-from app.core.auth_utils import create_access_token, decode_access_token
 from app.core.config import settings
 from app.core.errors import (
     ValidationError,
@@ -18,7 +17,8 @@ from app.core.query import paginate, scoped_query
 from app.core.security import (
     bump_token_version,
     clear_auth_cookie,
-    create_access_token as create_security_access_token,
+    create_access_token,
+    decode_access_token,
     set_auth_cookie,
     validate_token_version,
 )
@@ -113,7 +113,7 @@ def test_domain_error_handler_uses_safe_shape():
     }
 
 
-def test_pyjwt_compatibility_facade_and_token_version():
+def test_token_version_security_helpers():
     token = create_access_token(
         {"sub": "testuser"},
         token_version=3,
@@ -130,7 +130,7 @@ def test_pyjwt_compatibility_facade_and_token_version():
 
 def test_security_create_access_token_requires_token_version():
     with pytest.raises(TypeError):
-        create_security_access_token({"sub": "testuser"})
+        create_access_token({"sub": "testuser"})
 
 
 @pytest.mark.parametrize(
