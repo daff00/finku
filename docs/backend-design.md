@@ -793,6 +793,17 @@ If migration or verification fails:
 No migration is considered successful until the verifier prints a match for
 every account and the user completes the per-account reconciliation.
 
+The migration downgrade is unsupported. `alembic downgrade` must not be used
+as the production rollback path because it does not independently prove that
+all data and account balances were restored. Rollback is restore from the
+verified backup.
+
+This branch must not be merged or deployed before step 3 passes the step 3 exit
+criteria in `backend-ledger-migration`. In particular, every skipped module
+must be re-enabled or replaced by an equivalent test, and the live
+characterization cases for BCA -> Cash 400,000, USD display/net worth, and
+negative-expense rejection must pass.
+
 ## 13. Out of scope
 
 - Mandiri, Jago, Seabank, CSV, and other parser expansion

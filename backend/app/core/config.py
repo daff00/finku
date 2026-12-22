@@ -2,7 +2,8 @@ from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-_SECRET_NAMES = ("SECRET_KEY", "JWT_SECRET_KEY", "ADMIN_SECRET_KEY")
+_SECRET_NAMES = ("JWT_SECRET_KEY", "ADMIN_SECRET_KEY")
+_MIN_SECRET_LENGTH = 32
 _PLACEHOLDER_SECRETS = {
     "changeme",
     "change-me",
@@ -32,7 +33,6 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
     LOG_FILE: str | None = None
     DATABASE_URL: str
-    SECRET_KEY: str
     JWT_SECRET_KEY: str
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 10080
     COOKIE_SECURE: bool = False
@@ -47,11 +47,14 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_production_secrets(self):
         if self.ENVIRONMENT.casefold() == "production":
-            invalid_secrets = [
-                name
-                for name in _SECRET_NAMES
-                if _is_placeholder_secret(getattr(self, name))
-            ]
+            invalid_secrets = []
+            for name in _SECRET_NAMES:
+                value = getattr(self, name)
+                if (
+                    _is_placeholder_secret(value)
+                    or len(value) < _MIN_SECRET_LENGTH
+                ):
+                    invalid_secrets.append(name)
             if invalid_secrets:
                 raise ValueError(
                     "Production secrets must be non-empty and non-placeholder: "
@@ -59,6 +62,6 @@ class Settings(BaseSettings):
                 )
         return self
 
-    model_config = SettingsConfigDict(env_file=".env")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 settings = Settings()

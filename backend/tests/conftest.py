@@ -8,7 +8,6 @@ from decimal import Decimal
 from app.core.auth_utils import create_access_token, hash_password
 from app.core.database import Base, get_db
 from app.models.models import User
-from app.main import app
 
 # ── Test Database Setup ───────────────────────────────────────────────────────
 
@@ -62,6 +61,8 @@ def client(db):
     Creates a FastAPI test client with the test DB injected.
     Overrides the real get_db dependency with test DB.
     """
+    from app.main import app
+
     def override_get_db():
         try:
             yield db
