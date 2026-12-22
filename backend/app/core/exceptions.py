@@ -4,10 +4,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from slowapi.errors import RateLimitExceeded
 
+from app.core.errors import register_domain_error_handlers
 from app.core.rate_limit import rate_limit_exceeded_handler
 
 
 def register_exception_handlers(app: FastAPI):
+    register_domain_error_handlers(app)
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):

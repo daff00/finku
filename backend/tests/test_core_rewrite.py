@@ -1,0 +1,142 @@
+from datetime import date, datetime, timezone
+from decimal import Decimal
+
+import pytest
+from fastapi import FastAPI
+from fastapi.responses import Response
+from fastapi.testclient import TestClient
+
+from app.core.auth_utils import create_access_token, decode_access_token
+from app.core.config import settings
+from app.core.errors import (
+    ValidationError,
+    register_domain_error_handlers,
+)
+from app.core.money import quantize_money, to_money
+from app.core.query import paginate, scoped_query
+from app.core.security import (
+    bump_token_version,
+    clear_auth_cookie,
+    set_auth_cookie,
+    validate_token_version,
+)
+from app.core.time import (
+    month_range,
+    parse_month,
+    today_in_jakarta,
+    utc_now,
+)
+from app.models.models import (
+    Account,
+    AccountTypeEnum,
+    BankEnum,
+    CurrencyEnum,
+    User,
+)
+
+
+def test_config_has_cookie_defaults():
+    assert settings.AUTH_COOKIE_LIFETIME_DAYS == 7
+    assert settings.COOKIE_SECURE is False
+
+
+def test_money_uses_decimal_and_rejects_float():
+    assert to_money("12.34") == Decimal("12.34")
+    assert quantize_money(Decimal("12.345")) == Decimal("12.35")
+    with pytest.raises(TypeError):
+        to_money(12.34)
+
+
+def test_time_helpers_use_utc_and_jakarta():
+    assert utc_now().tzinfo == timezone.utc
+    assert isinstance(today_in_jakarta(), date)
+    assert month_range(2026, 2) == (date(2026, 2, 1), date(2026, 2, 28))
+    assert parse_month("2026-02") == (2026, 2)
+
+
+def test_scoped_query_and_pagination(db):
+    user = db.query(User).filter(User.username == "testuser").one()
+    other = User(
+        username="other",
+        password_hash="hash",
+        display_name="Other",
+        is_active=True,
+    )
+    db.add(other)
+    db.commit()
+
+    account = Account(
+        user_id=user.id,
+        name="BCA",
+        bank=BankEnum.BCA,
+        type=AccountTypeEnum.SAVINGS,
+        color="#0066AE",
+        currency=CurrencyEnum.IDR,
+    )
+    other_account = Account(
+        user_id=other.id,
+        name="Other",
+        bank=BankEnum.BCA,
+        type=AccountTypeEnum.SAVINGS,
+        color="#0066AE",
+        currency=CurrencyEnum.IDR,
+    )
+    db.add_all([account, other_account])
+    db.commit()
+
+    scoped = scoped_query(db, Account, user.id).all()
+    assert [item.id for item in scoped] == [account.id]
+    assert paginate(
+        scoped_query(db, Account, user.id),
+        limit=1,
+        offset=0,
+    ).all() == [account]
+
+
+def test_domain_error_handler_uses_safe_shape():
+    app = FastAPI()
+    register_domain_error_handlers(app)
+
+    @app.get("/error")
+    def error():
+        raise ValidationError("Invalid input", details=["field"])
+
+    response = TestClient(app).get("/error")
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": "Invalid input",
+        "code": "VALIDATION_ERROR",
+        "status_code": 422,
+        "details": ["field"],
+    }
+
+
+def test_pyjwt_compatibility_facade_and_token_version():
+    token = create_access_token(
+        {"sub": "testuser"},
+        token_version=3,
+    )
+    payload = decode_access_token(token)
+
+    assert payload is not None
+    assert payload["sub"] == "testuser"
+    assert payload["token_version"] == 3
+    assert validate_token_version(payload, 3)
+    assert not validate_token_version(payload, 4)
+    assert bump_token_version(3) == 4
+
+
+def test_auth_cookie_settings():
+    response = Response()
+    set_auth_cookie(response, "token")
+    cookie = response.headers["set-cookie"]
+
+    assert "finku_auth=token" in cookie
+    assert "HttpOnly" in cookie
+    assert "SameSite=strict" in cookie
+    assert "Max-Age=604800" in cookie
+    assert "Secure" not in cookie
+
+    clear_response = Response()
+    clear_auth_cookie(clear_response)
+    assert "finku_auth=" in clear_response.headers["set-cookie"]

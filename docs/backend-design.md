@@ -49,8 +49,8 @@ incorrect is:
 - Keep one production parser: BCA PDF.
 - Prefer signed ledger amounts and a `transfer_group_id` over `TransferPair`,
   `direction`, and `fee_transaction_id`.
-- Keep an audit-only balance-record table because it preserves bank-reported
-  balance evidence. It does not participate in balance calculation.
+- Use ADJUSTMENT rows, with `note` and `created_at`, as the audit trail for
+  bank-reported balance corrections. Do not add a separate balance table.
 
 ### Clear layers
 
@@ -98,12 +98,10 @@ backend/app/
     user.py
     account.py
     transaction.py
-    balance_record.py
   schemas/
     auth.py
     account.py
     transaction.py
-    balance.py
     analytics.py
     exchange_rate.py
     import_result.py
@@ -119,7 +117,6 @@ backend/app/
     auth.py
     accounts.py
     transactions.py
-    balances.py
     analytics.py
     exchange_rate.py
     imports.py
@@ -133,7 +130,9 @@ This layout is intentionally shallow. `services/ledger.py` owns balance rules;
 `services/transactions.py` owns ordinary transaction rules;
 `services/transfers.py` owns transfer-group rules. `services/analytics.py`
 uses `ledger.account_balance` for net worth and shared date-range utilities for
-cash-flow summaries.
+cash-flow summaries. `schemas/account.py` contains the current-balance and
+balance-adjustment request/response schemas; there is no separate balance
+schema module or route.
 
 ## 4. Data model
 
@@ -146,6 +145,7 @@ cash-flow summaries.
 - `password_hash` string(255), non-null
 - `display_name` string(100), non-null
 - `is_active` boolean, non-null
+- `token_version` integer, non-null, default 0
 - `created_at` UTC timestamp, non-null
 
 #### accounts
@@ -165,7 +165,13 @@ cash-flow summaries.
 Indexes:
 
 - `(user_id, is_active)`
-- `(user_id, name, currency)` unique for active accounts
+- Partial unique index `(user_id, name, currency) WHERE is_active = 1`
+
+Before adding the partial unique index, the migration runs a preflight query
+for active accounts with the same `(user_id, name, currency)`. Each duplicate
+is resolved by suffixing the later account's name with `(2)`, `(3)`, and so
+on, incrementing until the name is unique. Account IDs and transactions remain
+unchanged. The migration reports the duplicate count and each rename.
 
 #### transactions
 
@@ -175,22 +181,23 @@ Indexes:
 - `date` SQL `DATE`, non-null
 - `amount` `Numeric(18,2)`, signed, non-null
 - `type` enum (`INCOME`, `EXPENSE`, `TRANSFER`, `ADJUSTMENT`)
-- `category` enum, non-null
+- `category` enum, non-null, including `ADJUSTMENT`
 - `note` string(255), non-null
-- `source` enum (`MANUAL`, `PDF`), non-null
+- `source` enum (`MANUAL`, `PDF`, `MIGRATION`), non-null
 - `currency` enum (`IDR`, `USD`), non-null
 - `transfer_group_id` string(36), nullable
-- `idempotency_key` string(64), nullable
+- `idempotency_key` string(64), nullable, stored only on the source row of a
+  transfer group
 - `source_row_hash` string(64), nullable
-- `rate_applied` `Numeric(18,8)`, nullable
-- `rate_fetched_at` UTC timestamp, nullable
-- `rate_is_stale` boolean, nullable
 - `created_at` UTC timestamp, non-null
 - `updated_at` UTC timestamp, non-null
 
 Constraints and indexes:
 
 - `amount != 0`
+- `INCOME` requires `amount > 0`
+- `EXPENSE` requires `amount < 0`
+- `ADJUSTMENT` and `TRANSFER` may be positive or negative, but not zero
 - `idempotency_key` is unique per `(user_id, idempotency_key)`
 - `source_row_hash` is unique per `(user_id, source_row_hash)`
 - `transfer_group_id` is required for `TRANSFER` rows
@@ -200,35 +207,79 @@ Constraints and indexes:
 - `(user_id, idempotency_key)` unique index
 - `(user_id, source_row_hash)` unique index
 
-No `ref_id`, `direction`, `original_amount`, or `original_currency` fields
-remain. `ref_id` was a business-event hash and caused legitimate duplicate
-manual entries to be rejected. `original_*` fields did not have an enforced
-conversion contract and were not used by reports.
+The import hash is built from account ID, transaction date, signed
+direction/type, amount, description, and either the BCA running-balance
+column or an occurrence ordinal:
 
-#### balance_records
+```text
+source_row_hash =
+  SHA256(
+    account_id
+    | date
+    | type
+    | amount
+    | description
+    | running_balance_or_occurrence_ordinal
+  )
+```
 
-This is an audit-only table. It is not a balance calculation source.
+The running-balance column is preferred because it distinguishes two identical
+rows in the same PDF. When the BCA statement does not expose a usable running
+balance, the parser uses the row's occurrence ordinal within the file as the
+fallback. The ordinal is not a global row number; it is the occurrence index
+for the same normalized row, so two Rp 19,400 purchases on one day remain
+distinct.
 
-- `id` integer primary key
-- `user_id` foreign key to `users.id`, non-null
-- `account_id` foreign key to `accounts.id`, non-null
-- `reported_balance` `Numeric(18,2)`, non-null
-- `recorded_at` UTC timestamp, non-null
-- `adjustment_transaction_id` foreign key to `transactions.id`, nullable
-- `created_at` UTC timestamp, non-null
+The uploaded PDF bytes are not part of the row identity. Re-uploading the same
+statement therefore uses the same row hashes, while the same account/date/type/
+amount/description values in a different statement are also eligible to
+deduplicate when the running balance or occurrence ordinal matches.
 
-Indexes:
+Before importing, the service checks whether the target account already has
+`source=PDF` rows inside the statement period. If any overlap exists, the
+import result includes a clear warning that existing PDF rows overlap the
+statement period and that duplicate rows will be skipped by source-row hash.
+The warning does not block the import.
 
-- `(user_id, account_id, recorded_at, id)`
+For ordinary transactions, the idempotency key is stored on that transaction.
+For a transfer, the key is stored only on the source row. It is not copied to
+the destination or fee rows, so the unique `(user_id, idempotency_key)` index
+does not fail on the second row.
 
-`POST /balances` writes a `balance_records` row and creates an `ADJUSTMENT`
-transaction equal to `reported_balance - account_balance(...)`. The audit row
-is evidence of the bank-reported value; the adjustment is the ledger effect.
+Replay semantics:
+
+- Same key and same normalized payload: return the original result.
+- Same key and a different normalized payload: return HTTP 422.
+- A key is scoped to the authenticated user.
+
+`idempotency_key` and `source_row_hash` remain separate columns. The
+recommendation is **no merge**: `idempotency_key` is a client request-retry
+token with a form-open lifetime, while `source_row_hash` is a deterministic
+source-row identity with a source-file lifetime. Combining them would blur
+request retry semantics with import source identity and would require a
+synthetic `kind` discriminator that carries no additional behavior.
+
+The following old fields are removed:
+
+- `ref_id`, because it was a business-event hash that rejected legitimate
+  identical manual entries
+- `direction`, because signed amounts plus `transfer_group_id` replace it
+- `original_amount` and `original_currency`, because they had no enforced
+  conversion contract and were not used by reports
+- transfer rate fields, because transfers use both user-supplied amounts and
+  never use or store an exchange rate
+
+ADJUSTMENT rows are the audit trail. Their `note` records why the adjustment
+was made and `created_at` records when it was created. The old balance table
+is dropped; it is not migrated to a separate audit table.
+
+The frontend `CategoryEnum` and category label map add `ADJUSTMENT`, so
+adjustment rows can be identified without a visual redesign.
 
 #### Removed tables
 
-- `transfer_pairs` is removed.
-- `balances` is renamed to `balance_records`; its rows are audit-only.
+- `TransferPair` is removed.
+- The old `balances` table is dropped after a verified backup.
 - No epoch baseline row is created.
 
 ### 4.2 Transfer model decision
@@ -248,10 +299,19 @@ fee link. The target model needs only a UUID on transaction rows and a signed
 amount. Deleting a transfer selects all rows with the group ID and deletes
 them atomically.
 
-The only reason to retain a `transfer_groups` table would be to store source,
-destination, and rate metadata as separate fields. The current design does
-not need that table: account IDs and signed amounts identify the legs, and
-rate metadata is stored on the transaction rows in the group.
+The invariants are:
+
+- A same-currency transfer group has exactly two transfer rows with opposite
+  signs and a sum of zero. Optional fee rows are negative EXPENSE rows and are
+  excluded from the two-row transfer sum.
+- A cross-currency transfer group has exactly two transfer rows with opposite
+  signs. Both amounts come from the user in their account-native currencies;
+  the rows cannot be summed across currencies. Optional fee rows are negative
+  EXPENSE rows in the same group.
+
+Cross-currency transfers never use or store an exchange rate. A separate
+`transfer_groups` table is not needed: account IDs and signed amounts identify
+the legs, and the optional fee is an ordinary negative EXPENSE row.
 
 ### 4.3 Money
 
@@ -277,7 +337,6 @@ def account_balance(
     account_id,
     *,
     as_of: date | None = None,
-    replace: tuple[Transaction | None, Transaction | None] | None = None,
 ) -> Decimal:
     ...
 ```
@@ -289,27 +348,46 @@ Behavior:
 2. Filter by `account_id`.
 3. If `as_of` is set, include rows with `date <= as_of`.
 4. Sum signed `amount` values.
-5. If `replace` is set, remove the old row's signed amount and add the proposed
-   row's signed amount.
-6. Quantize to cents.
+5. Quantize to cents.
+
+The current-balance endpoint is capped at today in Asia/Jakarta. It does not
+include future-dated transactions. This is the recommended policy: a current
+balance must describe the balance available now, and future-dated entries
+should remain visible in the transaction list but not affect the current
+balance. The endpoint's `as_of` value is the Jakarta calendar date converted
+to a UTC timestamp for the response.
 
 `account_balance` is used by:
 
-- latest-balance display
+- current-balance display
 - transaction and transfer validation
 - net-worth analytics
 - account balance adjustment
+- current-balance responses
 
 No snapshot is consulted. No epoch baseline is created.
 
-`balance_records` remains audit-only. A bank-reported balance is converted to
-an adjustment using the same `account_balance` function:
+The `replace` parameter is removed. A mutation applies its change inside the
+current database transaction, flushes it, and recomputes `account_balance`.
+If a business rule fails, the transaction is rolled back. This pattern is
+used for create, update, delete, transfer, and balance-adjustment operations.
+
+A bank-reported balance is converted to an adjustment using the same
+`account_balance` function:
 
 ```text
 adjustment_amount = reported_balance - account_balance(...)
 ```
 
 The adjustment is excluded from income and expense analytics.
+
+The insufficient-funds check applies to the current balance only, not to every
+historical date. This is the recommended policy because current funds are the
+observable guard against an overdraft, while replaying every historical
+balance for a backdated edit would require a separate historical ledger and
+would make ordinary corrections ambiguous. A backdated mutation is still
+validated against the current balance after flush; it is not validated at
+each date in the past.
 
 ## 6. Time rules
 
@@ -343,9 +421,12 @@ Rules:
 - A required account conversion happens exactly once per account.
 - Net worth converts each active account's native balance to IDR once, then
   sums.
-- Cross-currency transfer creation requires an available rate. A stale rate
-  requires explicit user confirmation. The applied rate, fetch time, and stale
-  status are persisted on the transfer rows.
+- Exchange rates are used only for net-worth display. They are not used for
+  transfers.
+- Cross-currency transfer requests take both amounts from the user. No
+  exchange rate is requested, calculated, confirmed, or stored for a transfer.
+- A stale exchange rate is flagged in the net-worth response. It is never
+  replaced by a hardcoded or made-up rate.
 
 ## 8. API contract decisions
 
@@ -356,9 +437,9 @@ The current contract is frozen in `docs/contract/openapi-before.json`.
 | `GET /` | Keep | No change. |
 | `GET /health` | Keep | No change. |
 | `POST /api/v1/auth/register` | Keep | Admin key comparison becomes constant-time. Frontend no change. |
-| `POST /api/v1/auth/login` | Keep | Login-specific rate limit. Frontend no change unless auth storage is changed. |
-| `POST /api/v1/auth/logout` | Keep | Stateless logout remains. |
-| `POST /api/v1/auth/refresh` | Keep | Shorter access-token lifetime is a security decision; frontend may need refresh handling. |
+| `POST /api/v1/auth/login` | Keep | Sets one HttpOnly, configurable-Secure, SameSite=Strict cookie. No JSON token. Frontend removes localStorage token use. |
+| `POST /api/v1/auth/logout` | Keep | Clears the auth cookie. Frontend removes localStorage token use. |
+| `POST /api/v1/auth/refresh` | Remove | No refresh endpoint or refresh token. |
 | `GET /api/v1/auth/me` | Keep | No change. |
 | `PATCH /api/v1/auth/me` | Keep | No change. |
 | `POST /api/v1/auth/change-password` | Keep | No change. |
@@ -366,30 +447,43 @@ The current contract is frozen in `docs/contract/openapi-before.json`.
 | `POST /api/v1/accounts` | Keep | No epoch baseline; response unchanged. |
 | `GET /api/v1/accounts/{id}` | Keep | No change. |
 | `GET /api/v1/accounts/{id}/transactions` | Keep | Uses shared pagination. |
+| `POST /api/v1/accounts/{id}/balance-adjustments` | Add | Input is `reported_balance` as a Decimal string. The server computes the difference against the current ledger and creates one signed ADJUSTMENT. Frontend adds a service/type and uses the returned transaction response. |
+| `GET /api/v1/accounts/{id}/balance` | Add | Returns `CurrentBalanceOut` (`account_id`, `currency`, `balance`, `as_of`). `as_of` is a UTC timestamp. Frontend adds a service/type. |
 | `PATCH /api/v1/accounts/{id}` | Keep | No change. |
 | `DELETE /api/v1/accounts/{id}` | Keep | Idempotent behavior remains. |
-| `GET /api/v1/transactions/` | Canonicalize | Use `GET /api/v1/transactions`; remove trailing-slash alias. Frontend service already uses the canonical path. |
-| `POST /api/v1/transactions/` | Canonicalize | Use `POST /api/v1/transactions`. Manual entry is never blocked by business-hash duplicates. Optional `Idempotency-Key` header controls retry safety. Signed amount response. Frontend amount handling changes. |
-| `GET /api/v1/transactions/{id}` | Keep | Signed amount response. |
-| `PATCH /api/v1/transactions/{id}` | Keep | Signed amount response; transfer rows are immutable. |
+| `GET /api/v1/transactions` | Canonicalize | Remove the trailing-slash alias. Responses expose signed amounts. Frontend display uses the absolute value and colors by sign. |
+| `POST /api/v1/transactions` | Canonicalize | Remove the trailing-slash alias. The request uses a positive amount plus type; the server derives the sign. The frontend sends `Idempotency-Key` generated once per form open and disables submit while pending. |
+| `GET /api/v1/transactions/{id}` | Keep | Signed amount response. Frontend display uses absolute value and sign color. |
+| `PATCH /api/v1/transactions/{id}` | Keep | Request uses positive amount plus type; response uses signed amount. Transfer rows remain immutable. |
 | `DELETE /api/v1/transactions/{id}` | Keep | Deletes all rows in a transfer group atomically. Direct fee-row deletion remains blocked. |
-| `POST /api/v1/transactions/transfer` | Keep | Returns source, destination, and fee rows. Removes `direction`; adds `transfer_group_id`. Signed amounts. Frontend transfer result handling changes. |
-| `GET /api/v1/balances` | Keep | Audit-only list of bank-reported balances. It no longer participates in calculation. Frontend no change for list consumers. |
-| `POST /api/v1/balances` | Keep | Writes a balance record and an adjustment transaction equal to the difference. Frontend response semantics change; it must understand the adjustment. |
-| `GET /api/v1/balances/{account_id}/latest` | Keep | Returns current ledger balance, not a snapshot. Response shape becomes `CurrentBalanceOut`; frontend type/service changes. |
+| `POST /api/v1/transactions/transfer` | Keep | A same-currency request takes one positive `amount`. A cross-currency request takes positive `from_amount` and `to_amount`; no exchange rate is used or stored. The server derives source-negative and destination-positive rows. The frontend sends `Idempotency-Key` once per form open and disables submit while pending. |
+| `GET /api/v1/balances` | Remove | Replaced by `GET /api/v1/accounts/{id}/balance`. |
+| `POST /api/v1/balances` | Remove | Replaced by `POST /api/v1/accounts/{id}/balance-adjustments`. |
+| `GET /api/v1/balances/{account_id}/latest` | Remove | Replaced by `GET /api/v1/accounts/{id}/balance`. |
 | `GET /api/v1/analytics/networth` | Keep | Native balance and IDR balance are returned. Conversion happens once per account. Frontend no change unless response types change. |
 | `GET /api/v1/analytics/monthly` | Keep | Jakarta current-month default and date-range utility. Frontend no change. |
 | `GET /api/v1/analytics/categories` | Keep | Adjustment and transfer rows excluded. Frontend no change. |
 | `GET /api/v1/analytics/accounts` | Keep | Adjustment and transfer rows excluded. Frontend no change. |
-| `POST /api/v1/import/` | Canonicalize | Use `POST /api/v1/import`. BCA PDF remains the only parser. Per-source-row hash. Frontend path unchanged if it already uses canonical path. |
+| `POST /api/v1/import` | Canonicalize | Remove the trailing-slash alias. BCA PDF remains the only parser. Per-source-row hash. The result includes `warnings`; an overlap warning is non-blocking. Frontend collection calls revert to the canonical no-trailing-slash path. |
 | `GET /api/v1/exchange-rate/USD` | Keep | Rate is a Decimal string in JSON. Frontend type changes from number to string. |
 | `GET /api/v1/exchange-rate/{from_currency}` | Keep | Rate is a Decimal string. Frontend type changes. |
 | `POST /api/v1/exchange-rate/clear-cache` | Keep | Admin-only check becomes explicit; frontend no change. |
 | `/docs`, `/redoc`, `/openapi.json` | Production change | Disabled in production. No frontend impact. |
 
-The old `/api/v1/transactions/` and `/api/v1/import/` trailing-slash aliases
-are removed. The frontend services are checked and adjusted only if they rely
-on those aliases.
+The frontend currently calls collection endpoints with trailing slashes to
+avoid a 307 redirect behind nginx. The rewrite removes those aliases and
+reverts all collection service calls to canonical no-trailing-slash paths in
+the same change.
+
+Verification through nginx uses `curl -i` on the canonical paths:
+
+```text
+curl -i http://localhost:8080/api/v1/accounts
+curl -i http://localhost:8080/api/v1/transactions
+curl -i -X POST http://localhost:8080/api/v1/import
+```
+
+Each response must be a normal API response, not HTTP 307.
 
 ## 9. Error model
 
@@ -399,7 +493,9 @@ Services raise domain exceptions:
 - `ConflictError`
 - `ValidationError`
 - `InsufficientFundsError`
+- `UnauthenticatedError`
 - `ForbiddenError`
+- `CsrfError`
 - `ExchangeRateUnavailableError`
 - `RateLimitedError`
 
@@ -421,6 +517,11 @@ Rules:
 - Internal exceptions are logged and return a generic HTTP 500.
 - Validation details contain field names and safe constraints, not submitted
   values.
+- Authentication failures return a generic unauthenticated response; the
+  login endpoint keeps its existing user/password error shape only where
+  required by the API contract.
+- CSRF failures return HTTP 403 and never reveal whether an Origin or Referer
+  check was the specific failure.
 - 503 is used only for unavailable required exchange rates.
 - 429 is used for rate limiting.
 
@@ -431,7 +532,7 @@ The review is based on the current code and the existing business-logic audit.
 | Area | Severity | Concrete scenario | Rewrite fix |
 |---|---|---|---|
 | User isolation | Medium | Import duplicate lookup omits `user_id`; malformed transfer-pair links can bypass ownership checks. | One scoped-query helper adds `user_id` in every financial query. |
-| JWT lifetime and storage | High | A seven-day bearer token stored in localStorage is exfiltrated by XSS and remains usable for a week. | Short-lived access token and explicit auth-storage decision. The preferred design is HttpOnly cookie refresh; this remains an open question. |
+| Cookie/JWT lifetime and storage | High | A bearer token stored in localStorage is exfiltrated by XSS and remains usable until expiry. | Use one HttpOnly cookie with `Secure` configurable and `SameSite=Strict`; no refresh token, no localStorage token, and no `/auth/refresh`. The JWT includes `token_version`, and password change increments it. |
 | Login brute force | High | An attacker sends unlimited password guesses because login has no login-specific limit. | Login failure limit and backoff. |
 | Admin key comparison | Low | A remote timing difference can reveal parts of the admin key. | `hmac.compare_digest`. |
 | Registration exposure | Medium | The registration endpoint is public but protected by a header. A leaked key allows account creation. | Keep admin-only, constant-time key check, remove public docs in production. |
@@ -441,19 +542,58 @@ The review is based on the current code and the existing business-logic audit.
 | Public docs in production | Medium | `/docs`, `/redoc`, and `/openapi.json` expose routes and schema. | Disable docs and OpenAPI in production. |
 | nginx security headers | Medium | Missing CSP, HSTS, frame, MIME, referrer, and permissions headers weaken browser defenses. | Add explicit security headers and HSTS for HTTPS deployments. |
 | Input ranges | High | Huge amounts exceed Numeric(18,2), negative expenses increase balances, and oversized strings reach the database. | Pydantic bounds, Decimal range checks, max string lengths, date-range validation, service re-check. |
-| Dependency health | High | `uv audit --locked --python-version 3.14` found 88 known vulnerabilities and one adverse project status in 80 packages. The main exposures include Pillow 12.3.0 (62 advisories), python-jose 3.5.0 (algorithm-confusion guard bypass), urllib3 2.7.0, httpx2 2.10.0, pyasn1 0.6.4, certifi, dnspython, mako, and ecdsa; `rsa` is archived. | Lockfile checks, dependency upgrades, and `uv audit` in CI/manual release checks. |
+| Dependency health | High | The earlier audit used Python 3.14 and may have included development packages, so it is not authoritative for the production runtime. | Recreate the local `.venv`, run `uv audit --locked --python-version 3.12 --no-dev`, and triage each advisory by runtime reachability. Replace python-jose with PyJWT. |
 
 The rewrite fixes user isolation, login rate limiting, constant-time admin-key
 comparison, import limits, safe errors, production docs exposure, nginx
-headers, input ranges, and dependency checks by design. JWT storage remains a
-decision requiring approval.
+headers, input ranges, and dependency checks by design. Cookie auth is the
+chosen storage model.
 
-Dependency audit is a manual check result, not a Stage 2 implementation:
+### CSRF assessment
 
-- `uv lock --check` passed.
-- `uv audit --locked --python-version 3.14` failed with 88 known
-  vulnerabilities and one adverse status.
-- The audit output was not used to change dependencies during Stage 1.
+The auth cookie is HttpOnly, `Secure` configurable, and `SameSite=Strict`.
+It has a 7-day lifetime with no sliding renewal. `COOKIE_SECURE` defaults to
+false for local HTTP development and must be true behind HTTPS. The cookie
+contains one JWT with `sub` and `token_version`.
+
+The JWT's `token_version` is compared with `users.token_version` on every
+authenticated request. Password change increments `users.token_version`,
+invalidating existing cookies immediately. Logout clears the cookie; it does
+not need a server-side denylist.
+The nginx same-origin proxy serves the frontend and `/api` on one origin, so
+the browser sends the cookie to API requests without a cross-origin credential
+flow. `SameSite=Strict` blocks cross-site requests from carrying the cookie.
+For defense in depth, unsafe methods validate the `Origin` header against
+every allowed origin in configuration and reject missing or mismatched origins.
+The API does not use GET for mutations.
+
+The login endpoint is a CSRF-sensitive cookie-setting endpoint. It must validate
+the Origin against the configured allowed-origin list and remain rate limited. The
+login limit is keyed by real client IP and username, with nginx forwarding the
+real client IP through a trusted proxy configuration. A shared proxy IP must
+not become the only limit. The login failure limit is independent of the
+account/session cookie.
+
+The cookie's HttpOnly flag prevents JavaScript from reading the token, but it
+does not prevent same-origin XSS from issuing requests. CSP and the existing
+nginx security-header work remain required.
+
+### Dependency audit and local environment
+
+The dependency audit is a manual Stage 2 prerequisite, not a Stage 1
+implementation:
+
+```text
+uv lock --check --python 3.12
+uv audit --locked --python-version 3.12 --no-dev
+```
+
+The local `.venv` must be recreated with Python 3.12 before this audit,
+because the current `.venv` may point to a removed interpreter. The audit
+must be triaged by runtime reachability: parser/PDF dependencies, JWT
+dependencies, HTTP client dependencies, and server dependencies are assessed
+for the code paths they actually execute. The earlier Python 3.14 audit is
+not reused as the production triage result.
 
 ## 11. DRY map
 
@@ -462,7 +602,7 @@ Dependency audit is a manual check result, not a Stage 2 implementation:
 | `user_id` filters repeated in routes and parser | `core/query.scoped_query` |
 | Balance formula in routes, analytics, parser, and service | `services/ledger.account_balance` |
 | Exchange provider/cache/conversion in route and analytics | `services/exchange_rate` |
-| Pagination in accounts, transactions, and balances | `core/query.paginate` |
+| Pagination in accounts, transactions, and account transaction lists | `core/query.paginate` |
 | Month/date ranges in analytics and parser | `core/time` |
 | Decimal declarations in models and schemas | `core/money.Money` |
 | `HTTPException` construction in routes | `core/errors` domain exceptions |
@@ -470,6 +610,8 @@ Dependency audit is a manual check result, not a Stage 2 implementation:
 | `TransferPair + direction + fee_transaction_id` | Signed rows plus `transfer_group_id` |
 | Empty parser registry | Direct BCA parser |
 | `SECRET_KEY`, `REGISTRATION_MODE`, unused app config | Removed config fields |
+| Old balance route/formula duplication | Account balance-adjustment and current-balance routes over `services/ledger.account_balance` |
+| Transfer exchange-rate logic and stale confirmation | No exchange rate in transfer service |
 
 ## 12. Migration plan
 
@@ -477,43 +619,99 @@ Dependency audit is a manual check result, not a Stage 2 implementation:
 
 1. Create a verified backup of the real database.
 2. Copy the backup to a temporary database path.
-3. Run the migration only against the copy.
-4. Run `backend/scripts/verify_ledger_migration.py`.
-5. Restore from backup if any account mismatch is found.
+3. Confirm that the dev branch contains the transfer and USD fixes from PR
+   #33 and PR #34. The migration does not run before those fixes are on dev.
+4. Run the migration only against the temporary copy.
+5. Run `backend/scripts/verify_ledger_migration.py`.
+6. Restore from backup if any account mismatch is found.
 
-The verifier refuses `finku.db` and `/data` paths.
+The verifier refuses `finku.db` and `/data` paths. The migration never touches
+real data or a production volume during development.
 
-### 12.2 Data transformation
+### 12.2 Preflight checks
+
+Before changing schema or data:
+
+1. Count rows where `original_amount IS NOT NULL` or
+   `original_currency IS NOT NULL`. Report this count as
+   `original_metadata_rows`.
+2. Query active accounts for duplicate `(user_id, name, currency)` groups.
+   Report the duplicate count and resolve each duplicate by suffixing the later
+   account name with `(2)`, `(3)`, and so on.
+3. Capture the old current balance for every account using the old snapshot +
+   transaction-cutoff logic.
+4. For USD accounts, capture both:
+   - the native old balance
+   - the old IDR value calculated independently from the native balance and
+     the rate used by the old net-worth conversion
+
+   The USD check does not trust only the previously displayed number.
+5. Check transfer-pair integrity and report any malformed or cross-user pair.
+6. Check active-account duplicate resolution and all required indexes before
+   applying the migration.
+7. Report INCOME rows whose note looks like a balance entry, including
+   `Saldo` and `Saldo bulanan`, as candidates for conversion to ADJUSTMENT.
+   This report is informational. Conversion is optional and requires explicit
+   user confirmation; the migration never converts these rows automatically.
+
+### 12.3 Data transformation
 
 For each account:
 
-1. Compute the old current balance using the current snapshot + transaction
-   cutoff logic.
-2. Sign existing transaction amounts:
+1. Sign existing transaction amounts:
    - `INCOME`: positive
    - `EXPENSE`: negative
-   - `TRANSFER OUT`: negative
-   - `TRANSFER IN`: positive
+   - source transfer: negative
+   - destination transfer: positive
    - fee: negative expense
-3. Sum the signed existing transaction amounts.
-4. Create one `ADJUSTMENT` amount:
+2. Sum the signed existing transaction amounts.
+3. Create one opening ADJUSTMENT for the account at the account's first
+   transaction date:
 
    ```text
-   old_current_balance - sum(signed_existing_transactions)
+   opening_adjustment =
+     old_current_balance - sum(signed_existing_transactions)
    ```
 
-   If the adjustment is zero, no adjustment row is created.
-5. Migrate `transfer_pairs` to one `transfer_group_id` per pair.
-6. Remove `direction`, `fee_transaction_id`, and `TransferPair`.
-7. Preserve non-epoch `balances` rows in `balance_records`.
-8. Drop epoch baseline rows.
-9. Convert import `ref_id` values to `source_row_hash`.
-10. Drop manual `ref_id` values; manual requests use optional
-    `Idempotency-Key`.
+   The date is `MIN(transactions.date)` for that account. The amount is the
+   old current balance minus all signed transaction effects. If the adjustment
+   is zero, no row is created. The opening adjustment is excluded from
+   income/expense analytics.
+
+   This date prevents a flat-zero historical period followed by a jump:
+   the opening balance is placed at the account's first transaction date,
+   and later rows continue from it.
+
+   If the account has no transactions, create an opening ADJUSTMENT at the
+   account creation date in Asia/Jakarta. The amount is the old current
+   balance (normally zero). This row uses `source=MIGRATION` and category
+   `ADJUSTMENT`.
+
+   Every opening row uses `source=MIGRATION` and category `ADJUSTMENT`.
+4. Assign one `transfer_group_id` to each old transfer pair. The source row
+   receives a negative signed amount, the destination row receives a positive
+   signed amount, and a fee row receives a negative EXPENSE amount.
+5. For each row with original metadata:
+   - append `Original: <amount> <currency>` to `note`
+   - if only one field exists, append the available field
+   - preserve the metadata suffix when truncating a note to 255 characters
+   - report the migrated row count
+6. Drop existing `ref_id` values. Old hashes cannot match the new
+   account/date/type/amount/description/running-balance identity. Manual
+   requests use `Idempotency-Key`.
+7. Drop the old `balances` table after the verified backup. The old snapshot
+   rows are not migrated to a separate audit table.
+8. Remove old transfer-pair, direction, and fee-link fields.
+9. Apply DB CHECK constraints:
+   - `amount != 0`
+   - `INCOME` requires `amount > 0`
+   - `EXPENSE` requires `amount < 0`
+   - `ADJUSTMENT` and `TRANSFER` may be positive or negative
+10. Apply the partial unique account index and the separate dedup indexes.
 
 The migration uses Alembic batch mode for every SQLite table change.
 
-### 12.3 Verification
+### 12.4 Verification
 
 `backend/scripts/verify_ledger_migration.py` accepts:
 
@@ -525,19 +723,65 @@ The migration uses Alembic batch mode for every SQLite table change.
 It prints:
 
 ```text
-account_id | account_name | old_balance | new_balance | result
+account_id | account_name | old_native | new_native | old_idr | new_idr | result
 ```
 
-It exits with status 1 if:
+For IDR accounts, `old_idr` and `new_idr` equal the native value. For USD
+accounts, the verifier independently calculates old and new IDR values from
+the native balance and the captured rate. It does not rely only on a previously
+displayed number.
+
+The verifier exits with status 1 if:
 
 - an account is missing after migration
-- old and new balances differ at the cent
+- old and new native balances differ at the cent
+- old and new IDR values differ at the cent
+- a USD account lacks a usable captured rate for verification
 - required old/new schema data is missing
+- `original_metadata_rows` does not match the count reported by migration
+- duplicate active-account resolution was incomplete
 
-The verifier has been exercised against temporary databases for both matching
-and mismatching paths.
+The verifier is not a tautology. It independently reads the before and after
+databases and checks:
 
-### 12.4 Rollback
+- row counts for accounts and transactions
+- total INCOME
+- total absolute EXPENSE
+- net transfer balance, with source rows negative and destination rows positive
+- every `transfer_group_id` has exactly the target invariant
+- every opening ADJUSTMENT independently recomputed as
+  `old snapshot - signed effects of transactions counted before the old cutoff`
+- a large opening adjustment without a real snapshot is flagged for review
+
+The verifier prints a per-account before/after table, including native and IDR
+values for USD accounts, and exits 1 on any independent mismatch.
+
+The current verifier has been exercised against temporary databases for both
+matching and mismatching paths. Stage 2 updates it to perform these independent
+checks and to print native and IDR values for USD accounts.
+
+### 12.5 Per-account reconciliation
+
+After the migration verifier passes, the user records the real bank balance
+once for every account through
+`POST /api/v1/accounts/{id}/balance-adjustments`.
+
+The endpoint:
+
+1. Reads the current ledger balance.
+2. Creates one ADJUSTMENT equal to `reported_balance - current_balance`.
+3. Stores the reason in `note` and the creation time in `created_at`.
+
+This reconciliation is required because the old balances came from the old
+snapshot logic and may not reflect the real bank balance after the migration.
+For USD accounts, the user enters the native bank balance. The current-balance
+endpoint returns native currency and amount; net worth converts that native
+balance to IDR once.
+
+The migration is not complete until this per-account reconciliation is
+performed and the current balance matches the real bank balance.
+
+### 12.6 Rollback
 
 If migration or verification fails:
 
@@ -547,7 +791,7 @@ If migration or verification fails:
 4. Start the backend on the restored schema.
 
 No migration is considered successful until the verifier prints a match for
-every account.
+every account and the user completes the per-account reconciliation.
 
 ## 13. Out of scope
 
@@ -559,25 +803,11 @@ every account.
 - Public self-registration
 - Public production Swagger/OpenAPI
 - A compatibility shim for old route aliases or old data-model fields
+- A compatibility shim for the old balance endpoints or `/auth/refresh`
 - A generic repository/unit-of-work abstraction
 - A separate `transfer_groups` table
+- Transfer exchange-rate lookup, stale confirmation, or rate persistence
 
 ## 14. Open questions for approval
 
-1. Should the rewrite keep `POST /balances` and `GET /balances` as audit
-   endpoints, or should they be renamed to account balance-adjustment
-   endpoints?
-2. Should signed transaction amounts be exposed in API responses, or should
-   the API remain positive amount plus type while the database stores signed
-   amounts?
-3. Should JWT use short-lived access tokens with HttpOnly cookie refresh, or
-   should the existing Bearer/localStorage flow remain?
-4. Is the audit-only `balance_records` table accepted, or should historical
-   snapshots be discarded after migration?
-5. Is the target `transfer_group_id` model accepted, including signed amounts
-   and no `direction` field?
-6. Is the removal of `original_amount` and `original_currency` accepted?
-7. Should stale exchange rates require explicit confirmation for cross-currency
-   transfers, or should stale rates be rejected?
-8. Should the existing `GET /balances/{account_id}/latest` response shape
-   remain `BalanceOut`, or should it become `CurrentBalanceOut`?
+No open questions remain in this design.
