@@ -1,6 +1,7 @@
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
+import jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import Response
@@ -17,6 +18,7 @@ from app.core.query import paginate, scoped_query
 from app.core.security import (
     bump_token_version,
     clear_auth_cookie,
+    create_access_token as create_security_access_token,
     set_auth_cookie,
     validate_token_version,
 )
@@ -36,7 +38,7 @@ from app.models.models import (
 
 
 def test_config_has_cookie_defaults():
-    assert settings.AUTH_COOKIE_LIFETIME_DAYS == 7
+    assert settings.ACCESS_TOKEN_EXPIRE_MINUTES == 10080
     assert settings.COOKIE_SECURE is False
 
 
@@ -126,6 +128,72 @@ def test_pyjwt_compatibility_facade_and_token_version():
     assert bump_token_version(3) == 4
 
 
+def test_security_create_access_token_requires_token_version():
+    with pytest.raises(TypeError):
+        create_security_access_token({"sub": "testuser"})
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"token_version": "3"},
+        {"token_version": None},
+        {"token_version": True},
+    ],
+)
+def test_validate_token_version_rejects_missing_or_wrong_type(payload):
+    assert not validate_token_version(payload, 3)
+
+
+def test_validate_token_version_rejects_mismatch():
+    assert not validate_token_version({"token_version": 4}, 3)
+
+
+def test_decode_access_token_rejects_missing_exp():
+    token = jwt.encode(
+        {"sub": "testuser", "token_version": 3},
+        settings.JWT_SECRET_KEY,
+        algorithm="HS256",
+    )
+    assert decode_access_token(token) is None
+
+
+def test_decode_access_token_rejects_tampered_token():
+    token = create_access_token(
+        {"sub": "testuser"},
+        token_version=3,
+    )
+    tampered = token[:-1] + ("A" if token[-1] != "A" else "B")
+    assert decode_access_token(tampered) is None
+
+
+def test_decode_access_token_rejects_algorithm_none():
+    token = jwt.encode(
+        {
+            "sub": "testuser",
+            "token_version": 3,
+            "exp": datetime.now(timezone.utc).timestamp() + 60,
+        },
+        key="",
+        algorithm="none",
+    )
+    assert decode_access_token(token) is None
+
+
+def test_decode_access_token_rejects_wrong_secret():
+    token = jwt.encode(
+        {
+            "sub": "testuser",
+            "token_version": 3,
+            "exp": datetime.now(timezone.utc).timestamp() + 60,
+        },
+        "wrong-secret-that-is-at-least-32-bytes",
+        algorithm="HS256",
+    )
+    assert decode_access_token(token) is None
+
+
 def test_auth_cookie_settings():
     response = Response()
     set_auth_cookie(response, "token")
@@ -135,6 +203,7 @@ def test_auth_cookie_settings():
     assert "HttpOnly" in cookie
     assert "SameSite=strict" in cookie
     assert "Max-Age=604800" in cookie
+    assert "Expires" not in cookie
     assert "Secure" not in cookie
 
     clear_response = Response()

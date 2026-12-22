@@ -35,7 +35,6 @@ class Settings(BaseSettings):
     SECRET_KEY: str
     JWT_SECRET_KEY: str
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 10080
-    AUTH_COOKIE_LIFETIME_DAYS: int = 7
     COOKIE_SECURE: bool = False
     AUTH_COOKIE_NAME: str = "finku_auth"
     ACCOUNTS_RATE_LIMIT: str = "100/minute"
