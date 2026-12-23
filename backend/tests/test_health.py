@@ -17,4 +17,9 @@ def test_health_check_reports_database_disconnected(client, db, monkeypatch):
     response = client.get("/health")
 
     assert response.status_code == 503
-    assert response.json() == {"status": "unhealthy", "database": "disconnected"}
+    assert response.json() == {
+        "error": "Database unavailable",
+        "code": "DATABASE_UNAVAILABLE",
+        "status_code": 503,
+        "details": [],
+    }

@@ -1,11 +1,11 @@
 # app/core/rate_limit.py
 from fastapi import Request
-from fastapi.responses import JSONResponse
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
 from app.core.config import settings
+from app.core.errors import error_response
 from app.core.security import decode_access_token
 
 
@@ -71,10 +71,8 @@ def rate_limit(limit: int, per: int):
 
 
 def rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded):
-    return JSONResponse(
+    return error_response(
         status_code=429,
-        content={
-            "error": "Too many requests",
-            "status_code": 429,
-        },
+        code="RATE_LIMITED",
+        error="Too many requests",
     )

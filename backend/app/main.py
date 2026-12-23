@@ -2,7 +2,6 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from loguru import logger
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -18,6 +17,7 @@ from app.api.routes import (
 )
 from app.core.config import settings
 from app.core.dependencies import DbSession
+from app.core.errors import DatabaseUnavailableError
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import LoggingMiddleware, setup_logging
 from app.core.origin import OriginValidationMiddleware
@@ -86,10 +86,7 @@ def create_app(environment: str | None = None) -> FastAPI:
         try:
             db.execute(text("SELECT 1"))
         except SQLAlchemyError:
-            return JSONResponse(
-                status_code=503,
-                content={"status": "unhealthy", "database": "disconnected"},
-            )
+            raise DatabaseUnavailableError("Database unavailable")
 
         return {
             "status": "healthy",

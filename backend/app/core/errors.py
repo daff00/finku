@@ -65,6 +65,11 @@ class RateLimitedError(DomainError):
     code = "RATE_LIMITED"
 
 
+class DatabaseUnavailableError(DomainError):
+    status_code = 503
+    code = "DATABASE_UNAVAILABLE"
+
+
 @dataclass(frozen=True)
 class ErrorPayload:
     error: str
@@ -73,28 +78,45 @@ class ErrorPayload:
     details: list[str]
 
 
+def error_response(
+    *,
+    error: str,
+    code: str,
+    status_code: int,
+    details: list[str] | None = None,
+) -> JSONResponse:
+    payload = ErrorPayload(
+        error=error,
+        code=code,
+        status_code=status_code,
+        details=details or [],
+    )
+    return JSONResponse(
+        status_code=payload.status_code,
+        content={
+            "error": payload.error,
+            "code": payload.code,
+            "status_code": payload.status_code,
+            "details": payload.details,
+        },
+    )
+
+
+async def domain_error_handler(
+    request: Request,
+    exc: DomainError,
+) -> JSONResponse:
+    logger.warning(
+        f"Domain error {exc.code} | "
+        f"{request.method} {request.url.path} | {exc.message}"
+    )
+    return error_response(
+        error=exc.message,
+        code=exc.code,
+        status_code=exc.status_code,
+        details=exc.details,
+    )
+
+
 def register_domain_error_handlers(app: FastAPI) -> None:
-    @app.exception_handler(DomainError)
-    async def domain_error_handler(
-        request: Request,
-        exc: DomainError,
-    ) -> JSONResponse:
-        logger.warning(
-            f"Domain error {exc.code} | "
-            f"{request.method} {request.url.path} | {exc.message}"
-        )
-        payload = ErrorPayload(
-            error=exc.message,
-            code=exc.code,
-            status_code=exc.status_code,
-            details=exc.details,
-        )
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={
-                "error": payload.error,
-                "code": payload.code,
-                "status_code": payload.status_code,
-                "details": payload.details,
-            },
-        )
+    app.add_exception_handler(DomainError, domain_error_handler)

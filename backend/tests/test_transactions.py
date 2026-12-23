@@ -541,6 +541,17 @@ def test_delete_transfer_cascades(client, sample_transfer):
     assert to_response.status_code == 404
 
 
+def test_delete_transfer_destination_cascades(client, sample_transfer):
+    from_tx_id = sample_transfer[0]["id"]
+    to_tx_id = sample_transfer[1]["id"]
+
+    response = client.delete(f"/api/v1/transactions/{to_tx_id}")
+
+    assert response.status_code == 204
+    assert client.get(f"/api/v1/transactions/{from_tx_id}").status_code == 404
+    assert client.get(f"/api/v1/transactions/{to_tx_id}").status_code == 404
+
+
 def test_delete_fee_transaction_directly_is_rejected(
     client, sample_account, sample_jago_account, db
 ):

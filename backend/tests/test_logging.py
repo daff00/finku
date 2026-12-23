@@ -1,5 +1,8 @@
 import sys
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
 from app.core import logging as app_logging
 from app.core.config import settings
 
@@ -66,3 +69,29 @@ def test_unwritable_log_directory_falls_back_to_console(monkeypatch, capsys):
 
     assert added_sinks == [sys.stderr]
     assert warnings and "access denied" in warnings[0]
+
+
+def test_logging_middleware_logs_request_client_ip(monkeypatch):
+    messages = []
+    monkeypatch.setattr(
+        app_logging.logger,
+        "info",
+        lambda message, *args: messages.append(message.format(*args)),
+    )
+    app = FastAPI()
+    app.add_middleware(app_logging.LoggingMiddleware)
+
+    @app.get("/ping")
+    def ping():
+        return {"ok": True}
+
+    with TestClient(
+        app,
+        client=("203.0.113.24", 43120),
+    ) as client:
+        assert client.get("/ping").status_code == 200
+
+    assert any(
+        "client=203.0.113.24" in message
+        for message in messages
+    )

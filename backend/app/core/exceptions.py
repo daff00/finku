@@ -1,10 +1,14 @@
 from loguru import logger
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
 from slowapi.errors import RateLimitExceeded
 
-from app.core.errors import register_domain_error_handlers
+from app.core.errors import (
+    DomainError,
+    domain_error_handler,
+    error_response,
+    register_domain_error_handlers,
+)
 from app.core.rate_limit import rate_limit_exceeded_handler
 
 
@@ -25,12 +29,10 @@ def register_exception_handlers(app: FastAPI):
                 f"{request.method} {request.url.path} | "
                 f"{exc.detail}"
             )
-        return JSONResponse(
+        return error_response(
             status_code=exc.status_code,
-            content={
-                "error": exc.detail,
-                "status_code": exc.status_code,
-            },
+            code=_code_for_status(exc.status_code),
+            error=exc.detail,
         )
 
     @app.exception_handler(RequestValidationError)
@@ -46,13 +48,11 @@ def register_exception_handlers(app: FastAPI):
             f"{request.method} {request.url.path} | "
             f"{details}"
         )
-        return JSONResponse(
+        return error_response(
             status_code=422,
-            content={
-                "error": "Validation error",
-                "status_code": 422,
-                "details": details,
-            },
+            code="VALIDATION_ERROR",
+            error="Validation error",
+            details=details,
         )
 
     @app.exception_handler(RateLimitExceeded)
@@ -61,15 +61,27 @@ def register_exception_handlers(app: FastAPI):
 
     @app.exception_handler(Exception)
     async def generic_exception_handler(request: Request, exc: Exception):
+        if isinstance(exc, DomainError):
+            return await domain_error_handler(request, exc)
         logger.exception(
             f"Unhandled exception | "
             f"{request.method} {request.url.path} | "
             f"{str(exc)}"
         )
-        return JSONResponse(
+        return error_response(
             status_code=500,
-            content={
-                "error": "Internal server error — please try again later",
-                "status_code": 500,
-            },
+            code="INTERNAL_SERVER_ERROR",
+            error="Internal server error — please try again later",
         )
+
+
+def _code_for_status(status_code: int) -> str:
+    return {
+        401: "UNAUTHENTICATED",
+        403: "FORBIDDEN",
+        404: "NOT_FOUND",
+        409: "CONFLICT",
+        422: "VALIDATION_ERROR",
+        429: "RATE_LIMITED",
+        500: "INTERNAL_SERVER_ERROR",
+    }.get(status_code, "HTTP_ERROR")

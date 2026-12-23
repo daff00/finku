@@ -38,6 +38,7 @@ from app.services.accounts import (
 )
 from app.services.analytics import net_worth
 from app.services.exchange_rate import get_exchange_rate
+from app.services.import_service import source_row_hash
 from app.services.import_service import (
     MAX_IMPORT_BYTES,
     import_bca_statement,
@@ -632,6 +633,33 @@ def test_import_uses_occurrence_hash_and_reports_overlap(db):
             Transaction.source_row_hash != "overlapping-source-row",
         )
         .all()
+    )
+
+
+def test_source_row_hash_uses_running_balance():
+    transaction = ParsedTransaction(
+        date=date.today(),
+        amount=Decimal("19400"),
+        type=TransactionTypeEnum.EXPENSE,
+        description="Kopi",
+        note="Kopi",
+        category=CategoryEnum.FOOD,
+        running_balance=Decimal("100000"),
+    )
+    changed_balance = ParsedTransaction(
+        date=transaction.date,
+        amount=transaction.amount,
+        type=transaction.type,
+        description=transaction.description,
+        note=transaction.note,
+        category=transaction.category,
+        running_balance=Decimal("100001"),
+    )
+
+    assert source_row_hash(1, transaction, 0) != source_row_hash(
+        1,
+        changed_balance,
+        0,
     )
 
 

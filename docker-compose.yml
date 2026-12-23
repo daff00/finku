@@ -14,8 +14,11 @@ services:
       ACCOUNTS_RATE_LIMIT: ${ACCOUNTS_RATE_LIMIT:-100/minute}
       API_RATE_LIMIT: ${API_RATE_LIMIT:-100/minute}
       TRANSACTIONS_RATE_LIMIT: ${TRANSACTIONS_RATE_LIMIT:-100/minute}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.28.0.0/24}
     volumes:
       - finku-data:/data
+    networks:
+      - finku
     restart: "no"
 
   backend:
@@ -26,6 +29,8 @@ services:
     environment: *backend_environment
     volumes:
       - finku-data:/data
+    networks:
+      - finku
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -41,7 +46,16 @@ services:
         condition: service_healthy
     ports:
       - "${FINKU_PORT:-8080}:8080"
+    networks:
+      - finku
     restart: unless-stopped
 
 volumes:
   finku-data:
+
+networks:
+  finku:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

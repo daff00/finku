@@ -102,6 +102,7 @@ Base URL: `http://localhost:8000/api/v1`
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | Token expiry | `10080` (7 days) |
 | `ALLOWED_ORIGINS` | CORS allowed origins | `http://localhost:5173` |
 | `LOGIN_RATE_LIMIT` | Login attempts per client IP and normalized username | `10/minute` |
+| `FORWARDED_ALLOW_IPS` | Proxy networks trusted to supply forwarded client IP headers | `172.28.0.0/24` |
 | `ENVIRONMENT` | Runtime environment; prevents development seeding in production | `development` |
 
 `ALLOWED_ORIGINS` must list each browser origin exactly (scheme and host,
@@ -110,3 +111,20 @@ matching `Origin`; missing or unlisted origins receive HTTP 403. Safe `GET`,
 `HEAD`, and `OPTIONS` requests skip this check. Set `LOGIN_RATE_LIMIT` in
 `backend/.env` to adjust the per-minute login-attempt limit for each client IP
 and normalized username.
+
+`FORWARDED_ALLOW_IPS` is the Uvicorn trusted-proxy network. Docker Compose
+uses the fixed `172.28.0.0/24` network subnet by default, so only nginx
+containers on that network may supply `X-Forwarded-For`. Override the value
+in the root `.env` when a different compose network is required.
+
+### Verify proxy client IP
+
+After `docker compose up -d --build`, make a request through nginx:
+
+```bash
+curl.exe http://localhost:8080/health
+docker compose logs backend --since 1m
+```
+
+Confirm the backend request log contains `client=<browser-client-IP>` rather
+than the nginx container address.

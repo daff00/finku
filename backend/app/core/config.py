@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     API_RATE_LIMIT: str = "100/minute"
     TRANSACTIONS_RATE_LIMIT: str = "100/minute"
     LOGIN_RATE_LIMIT: str = "10/minute"
+    FORWARDED_ALLOW_IPS: str = "172.28.0.0/24"
     ALLOWED_ORIGINS: list[str] = ["http://localhost:5173"]
     ADMIN_SECRET_KEY: str
     REGISTRATION_MODE: str = "admin_only"

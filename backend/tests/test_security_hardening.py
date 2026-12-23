@@ -53,39 +53,171 @@ def test_password_change_invalidates_cookie_and_relogin_restores_access(
     assert client.get("/api/v1/auth/me").status_code == 200
 
 
-def test_write_without_origin_is_rejected(client):
-    client.headers.pop("Origin")
-    response = client.post(
-        "/api/v1/auth/login",
-        data={"username": "testuser", "password": "password"},
-    )
+def test_login_without_origin_is_rejected(client):
+    with TestClient(
+        client.app,
+        raise_server_exceptions=False,
+    ) as test_client:
+        response = test_client.post(
+            "/api/v1/auth/login",
+            data={"username": "testuser", "password": "password"},
+        )
 
     assert response.status_code == 403
     assert response.json() == {
         "error": "Origin not allowed",
+        "code": "CSRF_ERROR",
         "status_code": 403,
+        "details": [],
     }
 
 
-def test_write_from_unlisted_origin_is_rejected(client):
+def test_register_without_origin_reaches_validation(client):
+    client.headers.pop("Origin")
+    response = client.post(
+        "/api/v1/auth/register",
+        json={},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "VALIDATION_ERROR"
+
+
+def test_register_with_unlisted_origin_reaches_validation(client):
     response = client.post(
         "/api/v1/auth/register",
         headers={"Origin": "https://unlisted.example"},
+        json={},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "VALIDATION_ERROR"
+
+
+def test_login_with_allowed_origin_passes_origin_check(client):
+    response = client.post(
+        "/api/v1/auth/login",
+        headers={"Origin": settings.ALLOWED_ORIGINS[0]},
+        data={"username": "testuser", "password": "wrong"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["code"] == "UNAUTHENTICATED"
+
+
+def test_transaction_with_unlisted_origin_is_csrf_rejected(
+    client, sample_account
+):
+    with TestClient(
+        client.app,
+        raise_server_exceptions=False,
+        cookies=client.cookies,
+    ) as test_client:
+        response = test_client.post(
+            "/api/v1/transactions",
+            headers={"Origin": "https://unlisted.example"},
+            json={
+                "account_id": sample_account["id"],
+                "date": "2026-07-01",
+                "amount": "100",
+                "type": "INCOME",
+                "category": "SALARY",
+            },
+        )
+
+    assert response.status_code == 403
+    assert response.json()["code"] == "CSRF_ERROR"
+
+
+def test_transaction_without_origin_is_csrf_rejected(
+    client, sample_account
+):
+    with TestClient(
+        client.app,
+        raise_server_exceptions=False,
+        cookies=client.cookies,
+    ) as test_client:
+        response = test_client.post(
+            "/api/v1/transactions",
+            json={
+                "account_id": sample_account["id"],
+                "date": "2026-07-01",
+                "amount": "100",
+                "type": "INCOME",
+                "category": "SALARY",
+            },
+        )
+
+    assert response.status_code == 403
+    assert response.json()["code"] == "CSRF_ERROR"
+
+
+def test_transaction_with_listed_origin_passes_origin_check(
+    client, sample_account
+):
+    response = client.post(
+        "/api/v1/transactions",
+        headers={"Origin": settings.ALLOWED_ORIGINS[0]},
         json={
-            "username": "blocked",
-            "password": "password",
-            "display_name": "Blocked",
+            "account_id": sample_account["id"],
+            "date": "2026-07-01",
+            "amount": "100",
+            "type": "INCOME",
+            "category": "SALARY",
         },
     )
 
+    assert response.status_code != 403
+
+
+def test_login_with_unlisted_origin_is_csrf_rejected(client):
+    with TestClient(
+        client.app,
+        raise_server_exceptions=False,
+    ) as test_client:
+        response = test_client.post(
+            "/api/v1/auth/login",
+            headers={"Origin": "https://unlisted.example"},
+            data={"username": "testuser", "password": "password"},
+        )
+
     assert response.status_code == 403
-    assert response.json()["error"] == "Origin not allowed"
+    assert response.json()["code"] == "CSRF_ERROR"
+
+
+def test_register_does_not_read_auth_cookie(client):
+    client.cookies.set(
+        settings.AUTH_COOKIE_NAME,
+        "malformed-cookie",
+        domain="testserver.local",
+        path="/",
+    )
+    response = client.post(
+        "/api/v1/auth/register",
+        headers={"X-Admin-Key": settings.ADMIN_SECRET_KEY},
+        json={
+            "username": "cookie-independent",
+            "password": "password",
+            "display_name": "Cookie Independent",
+        },
+    )
+
+    assert response.status_code == 201
 
 
 def test_safe_request_skips_origin_validation(client):
     response = client.get(
         "/api/v1/auth/me",
         headers={"Origin": ""},
+    )
+
+    assert response.status_code == 200
+
+
+def test_safe_request_with_unlisted_origin_passes_origin_check(client):
+    response = client.get(
+        "/api/v1/auth/me",
+        headers={"Origin": "https://unlisted.example"},
     )
 
     assert response.status_code == 200

@@ -177,6 +177,38 @@ def test_monthly_summary_and_category_analytics(
     assert spending.json()[0]["balance"] == "48000.00"
 
 
+def test_transfer_is_excluded_from_income_and_expense_analytics(
+    client, sample_account
+):
+    destination = _create_account(client, "Transfer destination", bank="JAGO")
+    _add_transaction(
+        client,
+        sample_account["id"],
+        "100000",
+        "INCOME",
+        "SALARY",
+    )
+    response = client.post(
+        "/api/v1/transactions/transfer",
+        json={
+            "from_account_id": sample_account["id"],
+            "to_account_id": destination["id"],
+            "date": today_in_jakarta().isoformat(),
+            "amount": "50000",
+        },
+    )
+    assert response.status_code == 201
+
+    monthly = client.get(
+        "/api/v1/analytics/monthly",
+        params={"months": 1},
+    )
+
+    assert monthly.status_code == 200
+    assert monthly.json()[0]["income"] == "100000.00"
+    assert monthly.json()[0]["expenses"] == "0.00"
+
+
 def test_analytics_month_parameter_is_validated(client):
     response = client.get(
         "/api/v1/analytics/categories",
@@ -257,6 +289,12 @@ def test_networth_excludes_adjustments_from_spending(client, sample_account):
         "/api/v1/analytics/categories",
         params={"month": today_in_jakarta().strftime("%Y-%m")},
     )
+    monthly = client.get(
+        "/api/v1/analytics/monthly",
+        params={"months": 1},
+    )
 
     assert spending.json() == []
     assert categories.json() == []
+    assert monthly.json()[0]["income"] == "0.00"
+    assert monthly.json()[0]["expenses"] == "0.00"

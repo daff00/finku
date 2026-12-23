@@ -9,9 +9,15 @@ from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.core.errors import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    RateLimitedError,
+    UnauthenticatedError,
     ValidationError,
     register_domain_error_handlers,
 )
+from app.core.exceptions import register_exception_handlers
 from app.core.money import quantize_money, to_money
 from app.core.query import paginate, scoped_query
 from app.core.security import (
@@ -40,6 +46,7 @@ from app.models.models import (
 def test_config_has_cookie_defaults():
     assert settings.ACCESS_TOKEN_EXPIRE_MINUTES == 10080
     assert settings.COOKIE_SECURE is False
+    assert settings.FORWARDED_ALLOW_IPS == "172.28.0.0/24"
 
 
 def test_money_uses_decimal_and_rejects_float():
@@ -111,6 +118,31 @@ def test_domain_error_handler_uses_safe_shape():
         "status_code": 422,
         "details": ["field"],
     }
+
+
+def test_all_error_responses_include_code():
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    @app.get("/error/{status_code}")
+    def error(status_code: int):
+        errors = {
+            401: UnauthenticatedError("Unauthorized"),
+            403: ForbiddenError("Forbidden"),
+            404: NotFoundError("Not found"),
+            409: ConflictError("Conflict"),
+            422: ValidationError("Invalid"),
+            429: RateLimitedError("Limited"),
+        }
+        if status_code == 500:
+            raise RuntimeError("failure")
+        raise errors[status_code]
+
+    client = TestClient(app, raise_server_exceptions=False)
+    for status_code in (401, 403, 404, 409, 422, 429, 500):
+        response = client.get(f"/error/{status_code}")
+        assert response.status_code == status_code
+        assert response.json()["code"]
 
 
 def test_token_version_security_helpers():

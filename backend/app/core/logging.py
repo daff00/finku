@@ -70,7 +70,9 @@ class LoggingMiddleware(BaseHTTPMiddleware):
 
         # log based on status code
         status_code = response.status_code
+        client_ip = request.client.host if request.client else "unknown"
         log_line = (
+            f"client={client_ip} "
             f"{request.method} {request.url.path} "
             f"→ {status_code} "
             f"({duration_ms:.1f}ms)"
