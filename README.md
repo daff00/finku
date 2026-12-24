@@ -72,6 +72,8 @@ Replace the example hostname in `backend/.env`'s `ALLOWED_ORIGINS` with the depl
 
 Login attempts are limited independently for each client IP and normalized username. The default is `10/minute`; set `LOGIN_RATE_LIMIT` in `backend/.env` to change it.
 
+`FORWARDED_ALLOW_IPS` is the trusted proxy network used by Uvicorn. Docker Compose uses the fixed `172.28.0.0/24` network subnet by default, so only nginx containers on that network may supply `X-Forwarded-For`. Override this value in `backend/.env` only when the Compose network subnet changes.
+
 ### Start and check
 
 ```bash
@@ -81,6 +83,17 @@ curl http://localhost:8080/health
 ```
 
 On Windows, use `curl.exe http://localhost:8080/health`. The `migrate` service applies Alembic migrations before the backend starts. Only the frontend port is published; the backend listens behind nginx.
+
+### Verify proxy client IP
+
+After `docker compose up -d --build`, make a request through nginx and inspect the backend request log:
+
+```powershell
+curl.exe http://localhost:8080/health
+docker compose logs backend --since 1m
+```
+
+Confirm the backend log contains `client=<browser-client-IP>` rather than the nginx container address. The browser-client-IP is the IP seen by the published frontend port, not the container's `172.28.0.x` address.
 
 ### Verify API collection paths
 

@@ -177,6 +177,68 @@ def test_monthly_summary_and_category_analytics(
     assert spending.json()[0]["balance"] == "48000.00"
 
 
+def test_monthly_summary_defaults_to_six_months(client):
+    response = client.get("/api/v1/analytics/monthly")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert len(data) == 6
+    assert data[-1]["month"] == today_in_jakarta().strftime("%Y-%m")
+
+
+def test_category_breakdown_orders_categories_and_sums_percentages(
+    client, sample_account
+):
+    today = today_in_jakarta()
+    _add_transaction(
+        client,
+        sample_account["id"],
+        "100000",
+        "INCOME",
+        "SALARY",
+        today,
+    )
+    for amount, category in (
+        ("50000", "FOOD"),
+        ("30000", "TRANSPORT"),
+        ("20000", "SHOPPING"),
+    ):
+        _add_transaction(
+            client,
+            sample_account["id"],
+            amount,
+            "EXPENSE",
+            category,
+            today,
+        )
+
+    response = client.get(
+        "/api/v1/analytics/categories",
+        params={"month": today.strftime("%Y-%m")},
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert [row["category"] for row in data] == [
+        "FOOD",
+        "TRANSPORT",
+        "SHOPPING",
+    ]
+    assert [row["percentage"] for row in data] == [50.0, 30.0, 20.0]
+    assert sum(row["percentage"] for row in data) == 100.0
+
+
+@pytest.mark.parametrize("endpoint", ("categories", "accounts"))
+def test_empty_month_analytics_return_empty_lists(client, endpoint):
+    response = client.get(
+        f"/api/v1/analytics/{endpoint}",
+        params={"month": "2000-01"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
 def test_transfer_is_excluded_from_income_and_expense_analytics(
     client, sample_account
 ):
